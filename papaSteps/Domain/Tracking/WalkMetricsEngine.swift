@@ -55,10 +55,18 @@ actor WalkMetricsEngine {
     private var lastDirectionDate: Date?
 
     private var relativeAltitudeStreamID: UUID?
+    private var latestElevationActivity: WalkMotionActivitySample?
+    private var lastRelativeAltitudeDate: Date?
     private var filteredRelativeAltitude: Double?
     private var relativeAltitudeReference: Double?
     private var accumulatedAscent: Double = 0
     private var hasRelativeAltitudeSample = false
+    private var hasLocationElevationSample = false
+    private var reconstructedFloorsAscended: Int?
+    private var filteredLocationElevation: Double?
+    private var locationElevationReference: Double?
+    private var locationElevationReferenceAccuracy: Double?
+    private var lastLocationElevationSample: WalkLocationSample?
     private var relativeAltitudeUnavailableReason: String?
 
     private var startAbsoluteAltitude: Double?
@@ -100,6 +108,10 @@ actor WalkMetricsEngine {
         latestPedometerEndDate = sample.endDate
         rawSteps = max(0, sample.cumulativeSteps)
         rawPedometerDistance = sample.cumulativeDistance.map { max(0, $0) }
+        // Pedometer data is cumulative from the walk's start, live or queried,
+        // so floors self-heal on the next callback after a pocketed stretch
+        // rather than waiting for finalization.
+        recordFloorsAscended(sample.cumulativeFloorsAscended)
 
         if (previousSteps == nil && sample.cumulativeSteps > 0)
             || (previousSteps.map { sample.cumulativeSteps > $0 } ?? false) {
@@ -243,6 +255,20 @@ actor WalkMetricsEngine {
         _ sample: RelativeAltitudeSample,
         receivedAt date: Date
     ) -> WalkMetricsSnapshot {
+        guard isActive,
+              sample.relativeAltitude.isFinite,
+              let startDate,
+              sample.timestamp >= startDate,
+              sample.timestamp <= date.addingTimeInterval(configuration.maximumLocationFutureSkew),
+              !pauseWindows.contains(where: { $0.contains(sample.timestamp) }),
+              lastRelativeAltitudeDate.map({ sample.timestamp > $0 }) ?? true else {
+            return snapshot(at: date)
+        }
+        if let lastRelativeAltitudeDate,
+           sample.timestamp.timeIntervalSince(lastRelativeAltitudeDate) > configuration.elevationBarometerStaleInterval {
+            relativeAltitudeStreamID = nil
+        }
+        lastRelativeAltitudeDate = sample.timestamp
         hasRelativeAltitudeSample = true
         relativeAltitudeUnavailableReason = nil
         altitudeSource = .barometer
@@ -250,8 +276,27 @@ actor WalkMetricsEngine {
             altitudeQuality = .good
         }
 
+        // The barometer is authoritative again from here. Drop the GPS
+        // baseline and its "estimated" marking; the ascent already credited to
+        // GPS stays in the shared total, so nothing is counted twice. Without
+        // this, one GPS sample taken while the barometer warmed up marked the
+        // whole walk as estimated and degraded.
+        hasLocationElevationSample = false
+        filteredLocationElevation = nil
+        locationElevationReference = nil
+        locationElevationReferenceAccuracy = nil
+        lastLocationElevationSample = nil
+
         if relativeAltitudeStreamID != sample.streamID {
             relativeAltitudeStreamID = sample.streamID
+            filteredRelativeAltitude = sample.relativeAltitude
+            relativeAltitudeReference = sample.relativeAltitude
+            return snapshot(at: date)
+        }
+
+        guard !isPaused, !isKnownStationary(at: sample.timestamp) else {
+            // Rebase on the raw reading so stationary/paused pressure changes
+            // cannot leak into the next climb through the smoothing filter.
             filteredRelativeAltitude = sample.relativeAltitude
             relativeAltitudeReference = sample.relativeAltitude
             return snapshot(at: date)
@@ -262,11 +307,6 @@ actor WalkMetricsEngine {
             + configuration.elevationSmoothingFactor
             * (sample.relativeAltitude - previousFiltered)
         filteredRelativeAltitude = filtered
-
-        guard isActive, !isPaused, isMoving(at: date) else {
-            relativeAltitudeReference = filtered
-            return snapshot(at: date)
-        }
 
         guard let reference = relativeAltitudeReference else {
             relativeAltitudeReference = filtered
@@ -281,6 +321,39 @@ actor WalkMetricsEngine {
             relativeAltitudeReference = filtered
         }
 
+        return snapshot(at: date)
+    }
+
+    /// Record barometric flights climbed over the whole walk, queried from
+    /// pedometer history rather than watched live.
+    ///
+    /// This is the only ascent evidence that survives suspension: iOS keeps
+    /// counting flights with the phone pocketed, while `CMAltimeter` relative
+    /// altitude has no historical query and simply stops arriving. It is used
+    /// only when it out-measures what the live sources saw (§6.4).
+    func applyFloorsReconstruction(
+        _ floorsAscended: Int?,
+        at date: Date
+    ) -> WalkMetricsSnapshot {
+        recordFloorsAscended(floorsAscended)
+        return snapshot(at: date)
+    }
+
+    private func recordFloorsAscended(_ floorsAscended: Int?) {
+        guard let floorsAscended, floorsAscended > 0 else { return }
+        reconstructedFloorsAscended = max(reconstructedFloorsAscended ?? 0, floorsAscended)
+    }
+
+    func ingestMotionActivity(
+        _ sample: WalkMotionActivitySample,
+        receivedAt date: Date
+    ) -> WalkMetricsSnapshot {
+        guard isActive, !isPaused,
+              sample.timestamp <= date,
+              latestElevationActivity.map({ sample.timestamp >= $0.timestamp }) ?? true else {
+            return snapshot(at: date)
+        }
+        latestElevationActivity = sample
         return snapshot(at: date)
     }
 
@@ -357,6 +430,7 @@ actor WalkMetricsEngine {
             }
         case .relativeAltitude:
             relativeAltitudeUnavailableReason = reason
+            relativeAltitudeStreamID = nil
         case .absoluteAltitude:
             absoluteAltitudeUnavailableReason = reason
         }
@@ -398,6 +472,7 @@ actor WalkMetricsEngine {
         discardUnconfirmedLocationCandidate()
         isPaused = true
         currentPauseStart = date
+        latestElevationActivity = nil
         pauseStepsBaseline = rawSteps
         pauseDistanceBaseline = rawPedometerDistance
         lastAcceptedLocation = nil
@@ -413,6 +488,7 @@ actor WalkMetricsEngine {
         commitPausedOffsets()
         closePauseWindow(at: date)
         isPaused = false
+        latestElevationActivity = nil
         lastAcceptedLocation = nil
         routeSegmentStartPending = true
         clearLocationReacquisition()
@@ -479,6 +555,7 @@ actor WalkMetricsEngine {
         isPaused = false
 
         let finalSnapshot = snapshot(at: date)
+        let resolvedElevation = resolvedElevationGain()
         let selectedDistance = selectedDistance()
         let effectiveSteps = effectiveStepCount()
         let resolvedMovingDuration = MovingTimeReconstruction.resolve(
@@ -511,9 +588,9 @@ actor WalkMetricsEngine {
             maximumSustainedSpeed: maximumSustainedSpeed,
             startAltitude: startAbsoluteAltitude,
             endAltitude: currentAbsoluteAltitude,
-            elevationGain: hasRelativeAltitudeSample ? accumulatedAscent : nil,
-            altitudeSource: altitudeSource,
-            altitudeQuality: altitudeQuality,
+            elevationGain: resolvedElevation?.metres,
+            altitudeSource: resolvedElevation?.source ?? altitudeSource,
+            altitudeQuality: resolvedElevation?.isEstimated == true ? .degraded : altitudeQuality,
             routeQuality: finalSnapshot.routeQuality,
             routeQualityReason: currentRouteQualityReason(),
             acceptedLocationCount: acceptedLocationCount,
@@ -574,6 +651,7 @@ actor WalkMetricsEngine {
             relativeAltitudeReference: relativeAltitudeReference,
             accumulatedAscent: accumulatedAscent,
             hasRelativeAltitudeSample: hasRelativeAltitudeSample,
+            hasLocationElevationSample: hasLocationElevationSample,
             relativeAltitudeUnavailableReason: relativeAltitudeUnavailableReason,
             startAbsoluteAltitude: startAbsoluteAltitude,
             currentAbsoluteAltitude: currentAbsoluteAltitude,
@@ -655,6 +733,7 @@ actor WalkMetricsEngine {
         relativeAltitudeReference = nil
         accumulatedAscent = checkpoint.accumulatedAscent
         hasRelativeAltitudeSample = checkpoint.hasRelativeAltitudeSample
+        hasLocationElevationSample = checkpoint.hasLocationElevationSample ?? false
         relativeAltitudeUnavailableReason = checkpoint.relativeAltitudeUnavailableReason
         startAbsoluteAltitude = checkpoint.startAbsoluteAltitude
         currentAbsoluteAltitude = checkpoint.currentAbsoluteAltitude
@@ -789,7 +868,8 @@ actor WalkMetricsEngine {
             routeLimitation = nil
         }
 
-        if sample.verticalAccuracy >= 0,
+        if sample.altitude.isFinite,
+           sample.verticalAccuracy > 0,
            sample.verticalAccuracy <= configuration.maximumVerticalAccuracy,
            currentAbsoluteAltitude == nil || altitudeSource != .barometer {
             recordAbsoluteAltitude(
@@ -801,6 +881,77 @@ actor WalkMetricsEngine {
         }
 
         ingestSpeedAndDirection(sample)
+        ingestLocationElevation(sample, startsNewSegment: startsNewSegment)
+    }
+
+    private func ingestLocationElevation(
+        _ sample: WalkLocationSample,
+        startsNewSegment: Bool
+    ) {
+        let hasFreshBarometer = relativeAltitudeUnavailableReason == nil
+            && lastRelativeAltitudeDate.map {
+                sample.timestamp.timeIntervalSince($0) <= configuration.elevationBarometerStaleInterval
+            } == true
+        guard !hasFreshBarometer else {
+            filteredLocationElevation = nil
+            locationElevationReference = nil
+            locationElevationReferenceAccuracy = nil
+            lastLocationElevationSample = nil
+            return
+        }
+        guard sample.altitude.isFinite,
+              sample.verticalAccuracy > 0,
+              sample.verticalAccuracy <= configuration.maximumElevationLocationAccuracy else {
+            filteredLocationElevation = nil
+            locationElevationReference = nil
+            locationElevationReferenceAccuracy = nil
+            lastLocationElevationSample = nil
+            return
+        }
+
+        if !startsNewSegment, let previous = lastLocationElevationSample {
+            let interval = sample.timestamp.timeIntervalSince(previous.timestamp)
+            let maximumChange = configuration.maximumWalkingSpeed * interval
+                + previous.verticalAccuracy + sample.verticalAccuracy
+            guard abs(sample.altitude - previous.altitude) <= maximumChange else {
+                // Reject an isolated vertical GPS jump as well as horizontal
+                // route jumps. The next valid reading must establish a baseline.
+                filteredLocationElevation = nil
+                locationElevationReference = nil
+                locationElevationReferenceAccuracy = nil
+                lastLocationElevationSample = nil
+                return
+            }
+        }
+        lastLocationElevationSample = sample
+
+        // A returning barometer starts a new baseline, avoiding overlap with
+        // the GPS ascent already included in the shared total.
+        relativeAltitudeStreamID = nil
+        hasLocationElevationSample = true
+        guard !startsNewSegment,
+              !isKnownStationary(at: sample.timestamp),
+              let previousFiltered = filteredLocationElevation,
+              let reference = locationElevationReference else {
+            filteredLocationElevation = sample.altitude
+            locationElevationReference = sample.altitude
+            locationElevationReferenceAccuracy = sample.verticalAccuracy
+            return
+        }
+
+        let filtered = previousFiltered + configuration.elevationSmoothingFactor
+            * (sample.altitude - previousFiltered)
+        filteredLocationElevation = filtered
+        let threshold = max(
+            configuration.locationElevationHysteresis,
+            max(locationElevationReferenceAccuracy ?? sample.verticalAccuracy, sample.verticalAccuracy) * 2
+        )
+        let change = filtered - reference
+        if abs(change) >= threshold {
+            accumulatedAscent += max(0, change)
+            locationElevationReference = filtered
+            locationElevationReferenceAccuracy = sample.verticalAccuracy
+        }
     }
 
     private func beginLocationReacquisition() {
@@ -1020,6 +1171,84 @@ actor WalkMetricsEngine {
         return hasWalkingSpeed || stepsAreFresh
     }
 
+    private struct ResolvedElevationGain {
+        let metres: Double
+        let isEstimated: Bool
+        let source: AltitudeSource
+    }
+
+    /// The ascent to report, with the source and confidence behind it.
+    ///
+    /// Live sources win whenever they observed at least as much as the
+    /// barometric floor count. Floors take over when they did not, which is
+    /// the pocketed-walk case: relative-altitude samples never reach a
+    /// suspended process, so the live total can be zero for a walk that
+    /// plainly climbed. Floors are barometric but coarse (whole flights), so a
+    /// walk that leans on them is reported as an estimate from the barometer.
+    private func resolvedElevationGain() -> ResolvedElevationGain? {
+        let observed: Double? = hasRelativeAltitudeSample || hasLocationElevationSample
+            ? accumulatedAscent
+            : nil
+        let floorMetres: Double? = reconstructedFloorsAscended.flatMap { floors in
+            let metres = Double(floors) * configuration.metresPerFloorAscended
+            return metres > 0 ? metres : nil
+        }
+
+        func fromLiveSources(_ metres: Double) -> ResolvedElevationGain {
+            ResolvedElevationGain(
+                metres: metres,
+                isEstimated: hasLocationElevationSample,
+                source: hasLocationElevationSample ? .location : .barometer
+            )
+        }
+
+        guard let floorMetres else {
+            return observed.map(fromLiveSources)
+        }
+        guard let observed, observed >= floorMetres else {
+            return ResolvedElevationGain(
+                metres: floorMetres,
+                isEstimated: true,
+                source: .barometer
+            )
+        }
+        return fromLiveSources(observed)
+    }
+
+    /// Whether the walker is *known* to have stopped, as opposed to merely
+    /// unobserved.
+    ///
+    /// Ascent used to be gated on positive movement evidence within a rolling
+    /// window, but that evidence is carried by live pedometer callbacks, which
+    /// stop arriving once the phone is pocketed and the process is suspended
+    /// (the same limitation `reconstructMovingTime` exists to work around).
+    /// Rebasing the altitude reference whenever that window lapsed discarded
+    /// every climb made with the screen off, which is most of a real walk.
+    /// Quiet sensors are not a stop, so only an explicit non-walking
+    /// classification rebases now; drift is left to the ascent hysteresis.
+    private func isKnownStationary(at date: Date) -> Bool {
+        guard let activity = latestElevationActivity,
+              activity.confidence >= .medium,
+              activity.timestamp <= date else {
+            return false
+        }
+
+        switch activity.activity {
+        case .walking, .running, .unknown:
+            return false
+        case .stationary, .cycling, .automotive:
+            // Activity updates arrive only on change, so a stop stands until a
+            // newer step or walking-speed fix supersedes it. It is not aged out
+            // on a timer, which would silently re-admit drift while parked.
+            let movingSpeedDate = (smoothedSpeed ?? 0) >= configuration.movingSpeedThreshold
+                ? lastSpeedDate
+                : nil
+            return ![lastStepChangeDate, movingSpeedDate]
+                .compactMap { $0 }
+                .contains { $0 > activity.timestamp }
+        }
+    }
+
     private func snapshot(at date: Date) -> WalkMetricsSnapshot {
         let selectedDistance = selectedDistance()
         let moving = isActive && !isPaused && isMoving(at: date)
@@ -1079,9 +1308,10 @@ actor WalkMetricsEngine {
             altitudeMetric = .unavailable(absoluteAltitudeUnavailableReason)
         }
 
+        let resolvedElevation = resolvedElevationGain()
         let elevationMetric: LiveMetric<Double>
-        if hasRelativeAltitudeSample {
-            elevationMetric = LiveMetric(value: accumulatedAscent, availability: .available)
+        if let resolvedElevation {
+            elevationMetric = LiveMetric(value: resolvedElevation.metres, availability: .available)
         } else if let relativeAltitudeUnavailableReason {
             elevationMetric = .unavailable(relativeAltitudeUnavailableReason)
         } else {
@@ -1099,6 +1329,8 @@ actor WalkMetricsEngine {
             direction: directionMetric,
             absoluteAltitude: altitudeMetric,
             elevationGain: elevationMetric,
+            elevationGainIsEstimated: resolvedElevation?.isEstimated ?? false,
+            elevationGainSource: resolvedElevation?.source ?? .unavailable,
             currentCoordinate: currentCoordinate,
             routeCoordinates: trackPoints.filter(\.isAccepted).map(\.coordinate),
             routeSegments: currentRouteSegments(),
@@ -1207,9 +1439,17 @@ actor WalkMetricsEngine {
         lastDirectionDate = nil
         relativeAltitudeStreamID = nil
         filteredRelativeAltitude = nil
+        latestElevationActivity = nil
+        lastRelativeAltitudeDate = nil
         relativeAltitudeReference = nil
         accumulatedAscent = 0
         hasRelativeAltitudeSample = false
+        hasLocationElevationSample = false
+        reconstructedFloorsAscended = nil
+        filteredLocationElevation = nil
+        locationElevationReference = nil
+        locationElevationReferenceAccuracy = nil
+        lastLocationElevationSample = nil
         relativeAltitudeUnavailableReason = nil
         startAbsoluteAltitude = nil
         currentAbsoluteAltitude = nil

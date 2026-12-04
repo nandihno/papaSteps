@@ -13,6 +13,50 @@ enum HealthWorkoutExportStatus: String, CaseIterable, Codable, Equatable, Sendab
     case failed
 }
 
+/// Where a walk's heart-rate zone boundaries came from.
+///
+/// Provenance matters here for the same reason it does for distance and steps
+/// (§4.6): zones computed by Health from age and resting rate mean something
+/// different from zones the user typed in themselves, and the interface should
+/// not present the two as equally authoritative.
+enum WalkHeartRateZoneSource: String, CaseIterable, Codable, Equatable, Sendable {
+    case system
+    case user
+    case app
+}
+
+/// One heart-rate zone, and how long a walk spent inside it.
+///
+/// Both boundaries are optional because the range is open at each end: the
+/// lowest zone has no minimum and the highest no maximum.
+struct WalkHeartRateZone: Identifiable, Codable, Equatable, Sendable {
+    let index: Int
+    let minimumBeatsPerMinute: Double?
+    let maximumBeatsPerMinute: Double?
+    let duration: TimeInterval
+
+    var id: Int { index }
+}
+
+/// A walk's time-in-zone breakdown for heart rate.
+struct WalkHeartRateZones: Codable, Equatable, Sendable {
+    let source: WalkHeartRateZoneSource
+    let zones: [WalkHeartRateZone]
+
+    /// Total time the zones account for.
+    ///
+    /// This is deliberately not assumed to equal the walk's duration: zones
+    /// only cover the stretches where the recording device actually had a
+    /// heart-rate reading, so a gap in coverage leaves this short.
+    var coveredDuration: TimeInterval {
+        zones.reduce(0) { $0 + $1.duration }
+    }
+
+    var hasMeasuredTime: Bool {
+        zones.contains { $0.duration > 0 }
+    }
+}
+
 struct HealthWalkingWorkout: Identifiable, Equatable, Sendable {
     let id: UUID
     let startDate: Date
@@ -22,6 +66,52 @@ struct HealthWalkingWorkout: Identifiable, Equatable, Sendable {
     let sourceName: String
     let sourceBundleIdentifier: String
     let timeZoneIdentifier: String?
+    /// Total ascent in metres, as the recording device measured it.
+    ///
+    /// This is `HKMetadataKeyElevationAscended`: the same figure Apple Fitness
+    /// shows as Elevation Gain, computed by a Watch or iPhone from its own
+    /// barometer. A workout imported from Health has no live sensor stream to
+    /// derive ascent from, so this metadata is the only authoritative source
+    /// for it. Absent for sources that do not record it.
+    let elevationAscendedMeters: Double?
+    /// Time-in-zone for heart rate, as the recording device measured it.
+    ///
+    /// Like ``elevationAscendedMeters`` this comes from the workout itself
+    /// rather than from any live stream of our own, so it is the only
+    /// authoritative breakdown available for an imported walk. Absent when the
+    /// source recorded no heart rate, or when the person has no zones set up.
+    let heartRateZones: WalkHeartRateZones?
+
+    init(
+        id: UUID,
+        startDate: Date,
+        endDate: Date,
+        movingDuration: TimeInterval,
+        distanceMeters: Double?,
+        sourceName: String,
+        sourceBundleIdentifier: String,
+        timeZoneIdentifier: String?,
+        elevationAscendedMeters: Double? = nil,
+        heartRateZones: WalkHeartRateZones? = nil
+    ) {
+        self.id = id
+        self.startDate = startDate
+        self.endDate = endDate
+        self.movingDuration = movingDuration
+        self.distanceMeters = distanceMeters
+        self.sourceName = sourceName
+        self.sourceBundleIdentifier = sourceBundleIdentifier
+        self.timeZoneIdentifier = timeZoneIdentifier
+        self.elevationAscendedMeters = elevationAscendedMeters.flatMap {
+            $0.isFinite && $0 >= 0 ? $0 : nil
+        }
+        // Zones that record no time at all describe a configuration rather
+        // than a measurement, and displaying them would imply the walk was
+        // tracked when it was not.
+        self.heartRateZones = heartRateZones.flatMap {
+            $0.hasMeasuredTime ? $0 : nil
+        }
+    }
 
     var elapsedDuration: TimeInterval {
         max(0, endDate.timeIntervalSince(startDate))
@@ -67,6 +157,25 @@ struct HealthMetricResult: Equatable, Sendable {
     let quality: MetricQuality
     let sourceIdentifier: String?
     let sourceName: String?
+    let isAuthoritative: Bool
+
+    init(
+        value: Double?,
+        sampleCount: Int,
+        coveredDuration: TimeInterval?,
+        quality: MetricQuality,
+        sourceIdentifier: String?,
+        sourceName: String?,
+        isAuthoritative: Bool = false
+    ) {
+        self.value = value
+        self.sampleCount = sampleCount
+        self.coveredDuration = coveredDuration
+        self.quality = quality
+        self.sourceIdentifier = sourceIdentifier
+        self.sourceName = sourceName
+        self.isAuthoritative = isAuthoritative
+    }
 
     static let unavailable = HealthMetricResult(
         value: nil,
@@ -74,7 +183,8 @@ struct HealthMetricResult: Equatable, Sendable {
         coveredDuration: nil,
         quality: .unavailable,
         sourceIdentifier: nil,
-        sourceName: nil
+        sourceName: nil,
+        isAuthoritative: false
     )
 }
 
@@ -107,6 +217,36 @@ struct HealthWalkInput: Equatable, Sendable {
     let motionSteps: Int?
     let routeQuality: RouteQuality
     let trackPoints: [NewTrackPoint]
+    let origin: WalkOrigin
+    let healthKitWorkoutUUID: UUID?
+
+    init(
+        id: UUID,
+        startDate: Date,
+        endDate: Date,
+        movingDuration: TimeInterval,
+        displayDistance: Double?,
+        routeDistance: Double?,
+        pedometerDistance: Double?,
+        motionSteps: Int?,
+        routeQuality: RouteQuality,
+        trackPoints: [NewTrackPoint],
+        origin: WalkOrigin = .papaSteps,
+        healthKitWorkoutUUID: UUID? = nil
+    ) {
+        self.id = id
+        self.startDate = startDate
+        self.endDate = endDate
+        self.movingDuration = movingDuration
+        self.displayDistance = displayDistance
+        self.routeDistance = routeDistance
+        self.pedometerDistance = pedometerDistance
+        self.motionSteps = motionSteps
+        self.routeQuality = routeQuality
+        self.trackPoints = trackPoints
+        self.origin = origin
+        self.healthKitWorkoutUUID = healthKitWorkoutUUID
+    }
 }
 
 enum HealthMetricsProcessor {

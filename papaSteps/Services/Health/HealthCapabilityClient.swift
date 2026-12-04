@@ -549,19 +549,76 @@ final class LiveHealthCapabilityClient: HealthDataProviding {
             unit: .count(),
             input: input
         )
-        async let distance = observations(
-            type: HKQuantityType(.distanceWalkingRunning),
-            unit: .meter(),
-            input: input
-        )
+        let authoritativeDistance: HealthMetricResult?
+        if input.origin == .appleHealth,
+           let workoutID = input.healthKitWorkoutUUID {
+            authoritativeDistance = try? await authoritativeWorkoutDistance(
+                for: workoutID
+            )
+        } else {
+            authoritativeDistance = nil
+        }
 
-        return try await HealthMetricsProcessor.enrichment(
+        let distanceObservations: [HealthQuantityObservation]
+        if authoritativeDistance == nil {
+            distanceObservations = try await observations(
+                type: HKQuantityType(.distanceWalkingRunning),
+                unit: .meter(),
+                input: input
+            )
+        } else {
+            distanceObservations = []
+        }
+
+        let enrichment = try await HealthMetricsProcessor.enrichment(
             heartRate: heartRate,
             walkingAsymmetry: asymmetry,
             steps: steps,
-            distance: distance,
+            distance: distanceObservations,
             input: input,
             enrichedAt: date
+        )
+        if let authoritativeDistance {
+            return WalkHealthEnrichment(
+                heartRate: enrichment.heartRate,
+                walkingAsymmetry: enrichment.walkingAsymmetry,
+                steps: enrichment.steps,
+                distance: authoritativeDistance,
+                enrichedAt: enrichment.enrichedAt
+            )
+        }
+        return enrichment
+    }
+
+    private func authoritativeWorkoutDistance(
+        for workoutID: UUID
+    ) async throws -> HealthMetricResult? {
+        let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            HKQuery.predicateForObject(with: workoutID),
+            HKQuery.predicateForWorkouts(with: .walking)
+        ])
+        let descriptor = HKSampleQueryDescriptor(
+            predicates: [.workout(predicate)],
+            sortDescriptors: [],
+            limit: 1
+        )
+        guard let workout = try await descriptor.result(for: healthStore).first,
+              let distance = workout
+                  .statistics(for: HKQuantityType(.distanceWalkingRunning))?
+                  .sumQuantity()?
+                  .doubleValue(for: .meter()),
+              distance.isFinite,
+              distance > 0 else {
+            return nil
+        }
+        return HealthMetricResult(
+            value: distance,
+            sampleCount: 1,
+            coveredDuration: max(0, workout.duration),
+            quality: .good,
+            sourceIdentifier: workout.sourceRevision.source.bundleIdentifier,
+            sourceName: workout.sourceRevision.source.name,
+            isAuthoritative: true
         )
     }
 
@@ -742,8 +799,79 @@ final class LiveHealthCapabilityClient: HealthDataProviding {
             },
             sourceName: workout.sourceRevision.source.name,
             sourceBundleIdentifier: workout.sourceRevision.source.bundleIdentifier,
-            timeZoneIdentifier: timeZone
+            timeZoneIdentifier: timeZone,
+            elevationAscendedMeters: Self.elevationAscended(from: workout),
+            heartRateZones: Self.heartRateZones(from: workout)
         )
+    }
+
+    /// The recording device's own time-in-heart-rate-zone breakdown.
+    ///
+    /// Apple Fitness shows this as the zone bars on a workout, and a walk
+    /// recorded on a Watch is the only place papaSteps can get it: there is no
+    /// way to reconstruct zone boundaries after the fact, because they depend
+    /// on Health settings as they stood when the walk happened. Boundaries are
+    /// unit-checked rather than assumed, for the same reason ascent is —
+    /// asking a quantity for the wrong unit traps.
+    private static func heartRateZones(
+        from workout: HKWorkout
+    ) -> WalkHeartRateZones? {
+        guard let group = workout.zoneGroup(for: HKQuantityType(.heartRate)) else {
+            return nil
+        }
+        let unit = HKUnit.count().unitDivided(by: .minute())
+        let boundary: (HKQuantity?) -> Double? = { quantity in
+            guard let quantity, quantity.is(compatibleWith: unit) else {
+                return nil
+            }
+            let value = quantity.doubleValue(for: unit)
+            return value.isFinite ? value : nil
+        }
+
+        let zones = group.zoneDurations
+            .filter { $0.duration.isFinite && $0.duration >= 0 }
+            .map { entry in
+                WalkHeartRateZone(
+                    index: entry.zone.index,
+                    minimumBeatsPerMinute: boundary(entry.zone.minimum),
+                    maximumBeatsPerMinute: boundary(entry.zone.maximum),
+                    duration: entry.duration
+                )
+            }
+            .sorted { $0.index < $1.index }
+        guard !zones.isEmpty else { return nil }
+
+        return WalkHeartRateZones(
+            source: Self.zoneSource(group.configuration.source),
+            zones: zones
+        )
+    }
+
+    private static func zoneSource(
+        _ source: HKWorkoutZoneConfiguration.Source
+    ) -> WalkHeartRateZoneSource {
+        switch source {
+        case .system: .system
+        case .user: .user
+        case .app: .app
+        @unknown default: .system
+        }
+    }
+
+    /// The recording device's own total ascent, in metres.
+    ///
+    /// Apple Fitness shows this value as Elevation Gain, so reading it is what
+    /// makes an imported Watch walk agree with Fitness instead of showing a
+    /// dash. The unit is checked rather than assumed: metadata quantities carry
+    /// their own units, and asking for metres from an incompatible quantity
+    /// traps.
+    private static func elevationAscended(from workout: HKWorkout) -> Double? {
+        guard let quantity = workout.metadata?[HKMetadataKeyElevationAscended]
+            as? HKQuantity,
+            quantity.is(compatibleWith: .meter()) else {
+            return nil
+        }
+        return quantity.doubleValue(for: .meter())
     }
 }
 
@@ -765,6 +893,7 @@ final class FakeHealthCapabilityClient: HealthDataProviding {
     private(set) var workoutCreationCount = 0
     private(set) var workoutEnsureCount = 0
     private(set) var walkingWorkoutReadAuthorizationCount = 0
+    private(set) var walkingWorkoutImportRequestCount = 0
     private(set) var backgroundDeliveryEnableCount = 0
     private(set) var isBackgroundDeliveryEnabled = false
     var backgroundDeliveryError: (any Error)?
@@ -811,14 +940,45 @@ final class FakeHealthCapabilityClient: HealthDataProviding {
         enrichmentRequestCount += 1
         if let enrichmentError { throw enrichmentError }
         guard isAvailable else { throw HealthDataError.unavailable }
-        return HealthMetricsProcessor.enrichment(
+        let authoritativeDistance: HealthMetricResult?
+        if input.origin == .appleHealth,
+           let workoutID = input.healthKitWorkoutUUID,
+           let workout = walkingWorkoutImports[workoutID]?.workout
+               ?? walkingWorkoutCandidates.first(where: { $0.id == workoutID }),
+           let distance = workout.distanceMeters,
+           distance.isFinite,
+           distance > 0 {
+            authoritativeDistance = HealthMetricResult(
+                value: distance,
+                sampleCount: 1,
+                coveredDuration: workout.movingDuration,
+                quality: .good,
+                sourceIdentifier: workout.sourceBundleIdentifier,
+                sourceName: workout.sourceName,
+                isAuthoritative: true
+            )
+        } else {
+            authoritativeDistance = nil
+        }
+
+        let enrichment = HealthMetricsProcessor.enrichment(
             heartRate: heartRateObservations,
             walkingAsymmetry: walkingAsymmetryObservations,
             steps: stepObservations,
-            distance: distanceObservations,
+            distance: authoritativeDistance == nil ? distanceObservations : [],
             input: input,
             enrichedAt: date
         )
+        if let authoritativeDistance {
+            return WalkHealthEnrichment(
+                heartRate: enrichment.heartRate,
+                walkingAsymmetry: enrichment.walkingAsymmetry,
+                steps: enrichment.steps,
+                distance: authoritativeDistance,
+                enrichedAt: enrichment.enrichedAt
+            )
+        }
+        return enrichment
     }
 
     func ensureWorkout(for input: HealthWalkInput) async throws -> UUID {
@@ -849,6 +1009,7 @@ final class FakeHealthCapabilityClient: HealthDataProviding {
 
     func walkingWorkoutImport(id: UUID) async throws
         -> HealthWalkingWorkoutImport {
+        walkingWorkoutImportRequestCount += 1
         guard let imported = walkingWorkoutImports[id] else {
             throw HealthDataError.workoutNotFound
         }

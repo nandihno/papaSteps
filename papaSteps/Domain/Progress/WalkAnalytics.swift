@@ -218,10 +218,19 @@ struct WalkAnalyticsSnapshot: Equatable, Sendable {
     let eligibleWalkCount: Int
     let ineligibleWalkCount: Int
     let personalBests: [PersonalBest]
-    let comparisons: [ProgressComparison]
+    /// Comparisons (vs. best/previous/4-week-average) for every week that
+    /// has walks, plus the current week even when it has none yet — keyed
+    /// so the Progress screen can show them for whichever week is selected,
+    /// not just the actual current week.
+    let comparisonsByWeek: [WalkWeek: [ProgressComparison]]
     let goals: [ProgressGoal]
     let currentStreak: Int
     let badges: [ProgressBadge]
+
+    /// Convenience for the common case of comparing the current week.
+    var comparisons: [ProgressComparison] {
+        comparisonsByWeek[currentWeek.week] ?? []
+    }
 
     static let empty = WalkAnalyticsSnapshot(
         rulesVersion: WalkEligibilityRules.current.version,
@@ -234,7 +243,7 @@ struct WalkAnalyticsSnapshot: Equatable, Sendable {
         eligibleWalkCount: 0,
         ineligibleWalkCount: 0,
         personalBests: [],
-        comparisons: [],
+        comparisonsByWeek: [:],
         goals: [],
         currentStreak: 0,
         badges: []
@@ -291,11 +300,7 @@ struct WalkAnalyticsService: Sendable {
             eligibleWalkCount: eligible.count,
             ineligibleWalkCount: walks.count - eligible.count,
             personalBests: personalBests(from: eligible),
-            comparisons: comparisons(
-                current: current,
-                weekly: weeklyAggregates,
-                currentWeek: currentWeek
-            ),
+            comparisonsByWeek: comparisonsByWeek(weeklyAggregates: weeklyAggregates, current: current),
             goals: goals(for: current.totals),
             currentStreak: streak(
                 from: countByWeek,
@@ -316,12 +321,29 @@ struct WalkAnalyticsService: Sendable {
         }
     }
 
+    /// Comparisons for every week with walks, plus `current` itself when it
+    /// has none yet (a freshly-started week still deserves a "This week"
+    /// baseline rather than an empty comparisons list).
+    private func comparisonsByWeek(
+        weeklyAggregates: [WeeklyWalkAggregate],
+        current: WeeklyWalkAggregate
+    ) -> [WalkWeek: [ProgressComparison]] {
+        var result = Dictionary(
+            uniqueKeysWithValues: weeklyAggregates.map { aggregate in
+                (aggregate.week, comparisons(for: aggregate, weekly: weeklyAggregates))
+            }
+        )
+        if result[current.week] == nil {
+            result[current.week] = comparisons(for: current, weekly: weeklyAggregates)
+        }
+        return result
+    }
+
     private func comparisons(
-        current: WeeklyWalkAggregate,
-        weekly: [WeeklyWalkAggregate],
-        currentWeek: WalkWeek
+        for aggregate: WeeklyWalkAggregate,
+        weekly: [WeeklyWalkAggregate]
     ) -> [ProgressComparison] {
-        let previousWeek = currentWeek.previous(in: timeZone)
+        let previousWeek = aggregate.week.previous(in: timeZone)
         return WalkProgressMetric.allCases.flatMap { metric in
             let best = weekly.map { metric.value(in: $0.totals) }.max()
             let previous = weekly.first(where: { $0.week == previousWeek })
@@ -331,7 +353,7 @@ struct WalkAnalyticsService: Sendable {
                 weekly: weekly,
                 endingBefore: previousWeek
             )
-            let currentValue = metric.value(in: current.totals)
+            let currentValue = metric.value(in: aggregate.totals)
 
             return [
                 comparison(metric, .bestWeek, current: currentValue, reference: best),

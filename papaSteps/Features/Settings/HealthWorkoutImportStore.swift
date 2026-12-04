@@ -12,8 +12,11 @@ final class HealthWorkoutImportStore {
         /// Imported before Apple Health finished syncing the location series.
         /// Re-importing is what fills the route in.
         let isAwaitingRoute: Bool
+        /// The papaSteps copy was deleted; the Apple Health workout remains.
+        let isDeleted: Bool
 
         var id: UUID { workout.id }
+        var isSelectable: Bool { !isImported && !isDeleted }
     }
 
     private(set) var items: [Item] = []
@@ -48,7 +51,7 @@ final class HealthWorkoutImportStore {
     }
 
     var selectableCount: Int {
-        items.lazy.filter { !$0.isImported }.count
+        items.lazy.filter(\.isSelectable).count
     }
 
     var canImport: Bool {
@@ -77,6 +80,7 @@ final class HealthWorkoutImportStore {
             let importedIDs = try repository.importedHealthWorkoutIDs(
                 in: candidateIDs
             )
+            let deletedIDs = try repository.deletedHealthWorkoutIDs(in: candidateIDs)
             let routelessIDs = try repository.healthWorkoutIDsAwaitingRoute(
                 in: candidateIDs
             )
@@ -85,15 +89,17 @@ final class HealthWorkoutImportStore {
                 // could still be syncing; after that it simply has none.
                 let isAwaitingRoute = routelessIDs.contains(workout.id)
                     && workout.mayStillBeAwaitingRoute(at: referenceDate)
+                    && !deletedIDs.contains(workout.id)
                 return Item(
                     workout: workout,
-                    isImported: importedIDs.contains(workout.id)
+                    isImported: !deletedIDs.contains(workout.id) && importedIDs.contains(workout.id)
                         && !isAwaitingRoute,
-                    isAwaitingRoute: isAwaitingRoute
+                    isAwaitingRoute: isAwaitingRoute,
+                    isDeleted: deletedIDs.contains(workout.id)
                 )
             }
             selectedIDs.formIntersection(
-                Set(items.filter { !$0.isImported }.map(\.id))
+                Set(items.filter(\.isSelectable).map(\.id))
             )
             if items.isEmpty {
                 message = "No walking workouts were returned for the last 90 days. This can also occur when read access is declined."
@@ -106,7 +112,7 @@ final class HealthWorkoutImportStore {
     }
 
     func toggleSelection(id: UUID) {
-        guard items.contains(where: { $0.id == id && !$0.isImported }) else {
+        guard items.contains(where: { $0.id == id && $0.isSelectable }) else {
             return
         }
         if selectedIDs.contains(id) {
@@ -117,7 +123,7 @@ final class HealthWorkoutImportStore {
     }
 
     func selectAllAvailable() {
-        selectedIDs = Set(items.filter { !$0.isImported }.map(\.id))
+        selectedIDs = Set(items.filter(\.isSelectable).map(\.id))
     }
 
     func clearSelection() {
@@ -136,7 +142,7 @@ final class HealthWorkoutImportStore {
         var repairedCount = 0
         var stillSyncingCount = 0
         var failedCount = 0
-        for item in items where ids.contains(item.id) && !item.isImported {
+        for item in items where ids.contains(item.id) && item.isSelectable {
             do {
                 let payload = try await client.walkingWorkoutImport(id: item.id)
                 if item.isAwaitingRoute && payload.routePoints.isEmpty {

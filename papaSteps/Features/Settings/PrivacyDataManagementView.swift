@@ -12,7 +12,13 @@ struct PrivacyDataManagementView: View {
             }
 
             Section("Export") {
-                Text("This beta does not export a file of your walk data. Your walks remain available in History on this iPhone. Export formats will be considered only after privacy, route-redaction, and support requirements are defined.")
+                Text("This beta does not export a file of your walk data. Export formats will be considered only after privacy, route-redaction, and support requirements are defined.")
+                    .foregroundStyle(Color.textSecondary)
+            }
+
+            Section("Walk retention") {
+                Text("papaSteps keeps completed walks for five calendar months after they end. Older local walks and their route points are permanently deleted when the app is opened. This includes walks recorded in papaSteps that may not have a copy in Apple Health. Unfinished walks are kept for recovery.")
+                Text("Workouts in Apple Health are not deleted. History, progress, personal bests, and achievements use the walks still saved on this iPhone.")
                     .foregroundStyle(Color.textSecondary)
             }
 
@@ -24,6 +30,9 @@ struct PrivacyDataManagementView: View {
                 .accessibilityIdentifier("privacy.deleteAll")
 
                 Text("This permanently deletes all papaSteps walk summaries, drafts, and saved route points from this iPhone. It does not delete workouts already saved to Apple Health.")
+                    .font(.footnote)
+                    .foregroundStyle(Color.textSecondary)
+                Text("papaSteps keeps identifiers for deleted completed walks to help prevent them from returning. These markers contain no route or Health measurements. Deleted Apple Health workouts cannot currently be imported again into papaSteps.")
                     .font(.footnote)
                     .foregroundStyle(Color.textSecondary)
             }

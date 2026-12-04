@@ -35,6 +35,11 @@ struct HealthInsightSection: View {
                 .accessibilityIdentifier("health.asymmetry")
             }
 
+            if let zones = detail.heartRateZones {
+                heartRateZoneBreakdown(zones)
+                    .accessibilityIdentifier("health.heartRateZones")
+            }
+
             if accessState == .requested {
                 Button {
                     refresh()
@@ -58,6 +63,74 @@ struct HealthInsightSection: View {
         }
         .padding(Spacing.cardPadding)
         .tintedSurface(.signalHealth)
+    }
+
+    /// Time the walk spent in each heart-rate zone.
+    ///
+    /// Bars are proportional to measured time rather than to the walk's
+    /// duration, because zones only account for the stretches where the
+    /// recording device actually had a reading.
+    private func heartRateZoneBreakdown(
+        _ zones: WalkHeartRateZones
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Time in zone")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(zoneSourceText(zones.source))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(zones.zones) { zone in
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Zone \(zone.index)")
+                            .font(.caption.weight(.medium))
+                        Text(zoneRangeText(zone))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(width: 78, alignment: .leading)
+
+                    ProgressView(
+                        value: zone.duration,
+                        total: max(zones.coveredDuration, 1)
+                    )
+                    .tint(Color.signalHealth)
+
+                    Text(WalkMetricFormatting.duration(zone.duration))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(zone.duration > 0 ? .primary : .secondary)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(
+                    "Zone \(zone.index), \(zoneRangeText(zone)), \(WalkMetricFormatting.duration(zone.duration))"
+                )
+            }
+        }
+    }
+
+    private func zoneRangeText(_ zone: WalkHeartRateZone) -> String {
+        switch (zone.minimumBeatsPerMinute, zone.maximumBeatsPerMinute) {
+        case let (minimum?, maximum?):
+            "\(Int(minimum.rounded()))–\(Int(maximum.rounded())) bpm"
+        case let (minimum?, nil):
+            "\(Int(minimum.rounded()))+ bpm"
+        case let (nil, maximum?):
+            "Under \(Int(maximum.rounded())) bpm"
+        case (nil, nil):
+            "Full range"
+        }
+    }
+
+    private func zoneSourceText(_ source: WalkHeartRateZoneSource) -> String {
+        switch source {
+        case .system: "Calculated by Health"
+        case .user: "Your Health settings"
+        case .app: "Set by the recording app"
+        }
     }
 
     private var enrichmentStatus: some View {

@@ -310,6 +310,9 @@ struct WalkDetail: Identifiable, Equatable, Sendable {
     let heartRateCoveredDuration: TimeInterval?
     let heartRateQuality: MetricQuality
     let heartRateSourceName: String?
+    /// Time-in-zone, present only for walks imported from Apple Health whose
+    /// recording device measured heart rate against configured zones.
+    let heartRateZones: WalkHeartRateZones?
     let walkingAsymmetryAverage: Double?
     let walkingAsymmetrySampleCount: Int
     let walkingAsymmetryCoveredDuration: TimeInterval?
@@ -367,7 +370,9 @@ struct WalkDetail: Identifiable, Equatable, Sendable {
             pedometerDistance: pedometerDistance,
             motionSteps: motionSteps,
             routeQuality: summary.routeQuality,
-            trackPoints: trackPoints
+            trackPoints: trackPoints,
+            origin: origin,
+            healthKitWorkoutUUID: origin == .appleHealth ? healthKitWorkoutUUID : nil
         )
     }
 }
@@ -426,6 +431,8 @@ struct WalkEngineCheckpoint: Codable, Equatable, Sendable {
     let relativeAltitudeReference: Double?
     let accumulatedAscent: Double
     let hasRelativeAltitudeSample: Bool
+    /// Optional so existing checkpoint JSON remains decodable.
+    var hasLocationElevationSample: Bool? = nil
     let relativeAltitudeUnavailableReason: String?
 
     let startAbsoluteAltitude: Double?

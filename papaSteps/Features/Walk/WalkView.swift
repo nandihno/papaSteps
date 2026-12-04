@@ -717,7 +717,7 @@ private struct LiveWalkContent: View {
                         metrics.elevationGain.value,
                         configuration: displayPreferences.configuration
                     ),
-                    detail: WalkMetricFormatting.detail(for: metrics.elevationGain.availability),
+                    detail: elevationGainDetail,
                     systemImage: WalkSymbol.elevationGain
                 )
                 MetricTile(
@@ -839,6 +839,19 @@ private struct LiveWalkContent: View {
             WalkMetricFormatting.detail(for: metrics.distance.availability)
         default:
             metrics.distanceSource.displayName
+        }
+    }
+
+    private var elevationGainDetail: String {
+        guard metrics.elevationGainIsEstimated else {
+            return WalkMetricFormatting.detail(for: metrics.elevationGain.availability)
+        }
+        return switch metrics.elevationGainSource {
+        case .location: "Estimated from GPS"
+        // Flights climbed are barometric but counted in whole floors, so the
+        // total is real but coarse.
+        case .barometer: "Estimated from flights climbed"
+        case .unavailable: WalkMetricFormatting.detail(for: metrics.elevationGain.availability)
         }
     }
 

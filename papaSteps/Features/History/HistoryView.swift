@@ -402,7 +402,9 @@ struct WalkDetailContent: View {
                             detail.elevationGain,
                             configuration: displayPreferences.configuration
                         ),
-                        detail: detail.altitudeQuality.displayName,
+                        detail: detail.altitudeSource == .location && detail.elevationGain != nil
+                            ? "Estimated from GPS"
+                            : detail.altitudeQuality.displayName,
                         systemImage: WalkSymbol.elevationGain
                     )
                     MetricTile(

@@ -18,7 +18,7 @@ struct ProgressDashboardView: View {
                 ContentUnavailableView {
                     Label("No Eligible Walks Yet", systemImage: WalkSymbol.progress)
                 } description: {
-                    Text("Progress includes every completed walk with a usable route, no matter how short. Your recording history remains unchanged.")
+                    Text("Progress includes saved completed walks with a usable route, no matter how short. papaSteps keeps completed walks for five months.")
                 }
             } else {
                 ProgressContent(
@@ -47,6 +47,18 @@ private struct ProgressContent: View {
     /// of flashing the oldest ones before jumping.
     @State private var chartScrollPosition: String
 
+    /// The week label tapped on the chart, if any. Drives the "This week"
+    /// section so tapping a bar swaps its contents to that week. Sticky:
+    /// unlike `liveChartSelection`, this only changes on a new tap, so the
+    /// chosen week stays shown after the finger lifts.
+    @State private var selectedWeekLabel: String?
+
+    /// Mirrors Swift Charts' own selection gesture, which Charts resets to
+    /// nil the moment the touch ends. Only non-nil updates are committed
+    /// into `selectedWeekLabel`, which is what gives selection its "stays
+    /// put after you lift your finger" behavior.
+    @State private var liveChartSelection: String?
+
     init(snapshot: WalkAnalyticsSnapshot, configuration: WalkDisplayConfiguration) {
         self.snapshot = snapshot
         self.configuration = configuration
@@ -73,34 +85,62 @@ private struct ProgressContent: View {
         .scrollEdgeEffectStyle(.soft, for: .top)
     }
 
-    // MARK: This week
+    // MARK: This week / selected week
+
+    /// The aggregate currently driving the hero section: the tapped chart
+    /// bar when one is selected, otherwise the actual current week.
+    private var displayedWeek: WeeklyWalkAggregate {
+        selectedWeek ?? snapshot.currentWeek
+    }
+
+    private var selectedWeek: WeeklyWalkAggregate? {
+        guard let selectedWeekLabel else { return nil }
+        return chartWeeks.first { Self.weekLabel($0.week) == selectedWeekLabel }
+    }
+
+    private var isViewingSelectedWeek: Bool {
+        guard let selectedWeek else { return false }
+        return selectedWeek.week != snapshot.currentWeek.week
+    }
 
     private var currentWeekSection: some View {
         VStack(alignment: .leading, spacing: Spacing.medium) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: Spacing.xxs) {
-                    Text("This week")
+                    Text(isViewingSelectedWeek ? "Selected week" : "This week")
                         .font(.sectionHeader)
-                    Text(currentWeekSubtitle)
+                    Text(weekSectionSubtitle)
                         .font(.footnote)
                         .foregroundStyle(Color.textSecondary)
                 }
                 Spacer()
-                streakChip
+                if isViewingSelectedWeek {
+                    Button("This Week") {
+                        selectedWeekLabel = nil
+                        liveChartSelection = nil
+                    }
+                        .font(.subheadline.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .accessibilityIdentifier("progress.selectedWeek.clear")
+                } else {
+                    streakChip
+                }
             }
 
             HeroMetric(
                 title: "Distance",
-                value: format(snapshot.currentWeek.totals.distanceMeters, metric: .distance),
-                detail: weekWalkCountDetail
+                value: format(displayedWeek.totals.distanceMeters, metric: .distance),
+                detail: weekWalkCountDetail(for: displayedWeek)
             )
 
             WalkMetricGrid {
-                metricTile(.duration, value: snapshot.currentWeek.totals.movingDuration)
-                metricTile(.steps, value: Double(snapshot.currentWeek.totals.steps))
-                metricTile(.elevation, value: snapshot.currentWeek.totals.elevationGain)
+                metricTile(.duration, value: displayedWeek.totals.movingDuration, week: displayedWeek)
+                metricTile(.steps, value: Double(displayedWeek.totals.steps), week: displayedWeek)
+                metricTile(.elevation, value: displayedWeek.totals.elevationGain, week: displayedWeek)
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: selectedWeekLabel)
     }
 
     private var streakChip: some View {
@@ -125,9 +165,7 @@ private struct ProgressContent: View {
                     y: .value("Distance", chartDistanceValue(aggregate.totals.distanceMeters))
                 )
                 .cornerRadius(6)
-                .foregroundStyle(
-                    Color.brandGreen.opacity(isCurrentWeek(aggregate.week) ? 1 : 0.45)
-                )
+                .foregroundStyle(barColor(for: aggregate.week))
                 .accessibilityLabel(weekAccessibilityLabel(aggregate.week))
                 .accessibilityValue(
                     WalkMetricFormatting.distance(
@@ -135,6 +173,15 @@ private struct ProgressContent: View {
                         configuration: configuration
                     )
                 )
+                .annotation(
+                    position: .top,
+                    spacing: 4,
+                    overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))
+                ) {
+                    if selectedWeek?.week == aggregate.week {
+                        selectionAnnotation(for: aggregate)
+                    }
+                }
             }
             .chartYScale(
                 domain: 0...max(1, chartWeeks.map { chartDistanceValue($0.totals.distanceMeters) }.max() ?? 0)
@@ -156,19 +203,42 @@ private struct ProgressContent: View {
             .chartScrollableAxes(.horizontal)
             .chartXVisibleDomain(length: Self.visibleWeekCount)
             .chartScrollPosition(x: $chartScrollPosition)
+            .chartXSelection(value: $liveChartSelection)
+            .onChange(of: liveChartSelection) { _, newValue in
+                if let newValue {
+                    selectedWeekLabel = newValue
+                }
+            }
             .frame(minHeight: 200, maxHeight: 280)
             .accessibilityLabel("Weekly distance chart")
+            .accessibilityHint("Double tap and drag to inspect a week's totals.")
             .accessibilityIdentifier("progress.weeklyDistance.chart")
         }
+    }
+
+    private func selectionAnnotation(for aggregate: WeeklyWalkAggregate) -> some View {
+        VStack(spacing: 2) {
+            Text(Self.weekLabel(aggregate.week))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Color.textSecondary)
+            Text(format(aggregate.totals.distanceMeters, metric: .distance))
+                .font(.caption.weight(.bold))
+                .monospacedDigit()
+                .foregroundStyle(Color.textPrimary)
+        }
+        .padding(.horizontal, Spacing.xs)
+        .padding(.vertical, Spacing.xxs)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 6))
     }
 
     // MARK: Comparisons
 
     private var comparisonsSection: some View {
-        SectionCard(title: "Weekly comparisons", systemImage: WalkSymbol.progress) {
+        let weekComparisons = snapshot.comparisonsByWeek[displayedWeek.week] ?? []
+        return SectionCard(title: "Weekly comparisons", systemImage: WalkSymbol.progress) {
             VStack(alignment: .leading, spacing: Spacing.medium) {
                 ForEach(WalkProgressMetric.allCases) { metric in
-                    let metricComparisons = snapshot.comparisons.filter { $0.metric == metric }
+                    let metricComparisons = weekComparisons.filter { $0.metric == metric }
                     if !metricComparisons.isEmpty {
                         VStack(alignment: .leading, spacing: Spacing.xs) {
                             Label(metric.title, systemImage: icon(for: metric))
@@ -242,17 +312,17 @@ private struct ProgressContent: View {
 
     // MARK: Helpers
 
-    private func metricTile(_ metric: WalkProgressMetric, value: Double) -> some View {
+    private func metricTile(_ metric: WalkProgressMetric, value: Double, week: WeeklyWalkAggregate) -> some View {
         MetricTile(
             title: metric.title,
             value: format(value, metric: metric),
-            detail: weekWalkCountDetail,
+            detail: weekWalkCountDetail(for: week),
             systemImage: icon(for: metric)
         )
     }
 
-    private var weekWalkCountDetail: String {
-        "\(snapshot.currentWeek.walkCount) eligible walk\(snapshot.currentWeek.walkCount == 1 ? "" : "s")"
+    private func weekWalkCountDetail(for week: WeeklyWalkAggregate) -> String {
+        "\(week.walkCount) eligible walk\(week.walkCount == 1 ? "" : "s")"
     }
 
     private func format(_ value: Double, metric: WalkProgressMetric) -> String {
@@ -286,8 +356,8 @@ private struct ProgressContent: View {
         }
     }
 
-    private var currentWeekSubtitle: String {
-        let start = snapshot.currentWeek.week.date(in: .current)
+    private var weekSectionSubtitle: String {
+        let start = displayedWeek.week.date(in: .current)
         return "Week of \(start.formatted(.dateTime.day().month(.wide)))"
     }
 
@@ -302,6 +372,14 @@ private struct ProgressContent: View {
 
     private func isCurrentWeek(_ week: WalkWeek) -> Bool {
         week == snapshot.currentWeek.week
+    }
+
+    /// Full opacity for the week the hero section is currently showing —
+    /// the tapped bar when one is selected, otherwise the current week —
+    /// so the chart always echoes what's on screen above it.
+    private func barColor(for week: WalkWeek) -> Color {
+        let isEmphasized = selectedWeek?.week == week || (selectedWeek == nil && isCurrentWeek(week))
+        return Color.brandGreen.opacity(isEmphasized ? 1 : 0.35)
     }
 
     private func chartDistanceValue(_ meters: Double) -> Double {

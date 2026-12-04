@@ -14,8 +14,18 @@ struct TrackingConfiguration: Equatable, Sendable {
     var directionSmoothingFactor: Double = 0.35
     var metricStaleInterval: TimeInterval = 8
     var movementEvidenceInterval: TimeInterval = 4
+    /// Altitude must bridge irregular step callbacks, including slow stairs
+    /// where usable horizontal GPS speed may never be available.
+    var elevationMovementEvidenceInterval: TimeInterval = 30
     var elevationSmoothingFactor: Double = 0.25
     var elevationHysteresis: Double = 1
+    var elevationBarometerStaleInterval: TimeInterval = 30
+    var maximumElevationLocationAccuracy: Double = 10
+    var locationElevationHysteresis: Double = 3
+    /// Metres credited per barometric flight climbed, used only when floors
+    /// out-measure what the live sources observed (§6.4 supplementary floors).
+    /// Matches the ~3 m per flight Apple Health assumes.
+    var metresPerFloorAscended: Double = 3
     var checkpointInterval: TimeInterval = 60
     /// Bucket size for rebuilding moving time from pedometer history at
     /// finalization (§ moving-time reconstruction).
@@ -91,6 +101,10 @@ struct WalkMetricsSnapshot: Equatable, Sendable {
     var direction: LiveMetric<Double>
     var absoluteAltitude: LiveMetric<Double>
     var elevationGain: LiveMetric<Double>
+    var elevationGainIsEstimated = false
+    /// Which source the reported gain came from, so an estimate can say
+    /// whether it was read off GPS altitude or off barometric flights.
+    var elevationGainSource: AltitudeSource = .unavailable
     var currentCoordinate: WalkCoordinate?
     var routeCoordinates: [WalkCoordinate]
     var routeSegments: [[WalkCoordinate]]
@@ -146,6 +160,32 @@ struct PedometerSample: Codable, Equatable, Sendable {
     let cumulativeDistance: Double?
     let currentPace: Double?
     let currentCadence: Double?
+    /// Barometric flights climbed over the same window, computed by iOS itself.
+    ///
+    /// Unlike `CMAltimeter` relative altitude, this survives suspension:
+    /// `queryPedometerData` reports it for any past interval, whether or not
+    /// this process was alive to observe it. That makes it the only ascent
+    /// evidence available for a pocketed walk, and § 6.4 admits it as a
+    /// supplementary source.
+    let cumulativeFloorsAscended: Int?
+
+    init(
+        startDate: Date,
+        endDate: Date,
+        cumulativeSteps: Int,
+        cumulativeDistance: Double?,
+        currentPace: Double?,
+        currentCadence: Double?,
+        cumulativeFloorsAscended: Int? = nil
+    ) {
+        self.startDate = startDate
+        self.endDate = endDate
+        self.cumulativeSteps = cumulativeSteps
+        self.cumulativeDistance = cumulativeDistance
+        self.currentPace = currentPace
+        self.currentCadence = currentCadence
+        self.cumulativeFloorsAscended = cumulativeFloorsAscended.map { max(0, $0) }
+    }
 }
 
 struct RelativeAltitudeSample: Codable, Equatable, Sendable {

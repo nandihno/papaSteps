@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import SwiftData
 
 @MainActor
@@ -18,12 +19,23 @@ protocol WalkRepository: AnyObject {
     /// A route reduced to at most `maximumPoints`, for list thumbnails.
     func fetchRoutePreview(id: UUID, maximumPoints: Int) throws -> [WalkCoordinate]
     func importedHealthWorkoutIDs(in ids: Set<UUID>) throws -> Set<UUID>
+    func deletedHealthWorkoutIDs(in ids: Set<UUID>) throws -> Set<UUID>
     /// Imported workouts that still hold no route.
     ///
     /// Apple Health can hand over a workout before its location series has
     /// finished syncing, so these are worth re-importing: the second pass is
     /// what fills the route in.
     func healthWorkoutIDsAwaitingRoute(in ids: Set<UUID>) throws -> Set<UUID>
+    /// Imported walks that hold no elevation gain.
+    ///
+    /// Walks imported before workout elevation was read show a dash forever
+    /// otherwise. Unlike a route, this metadata never arrives late, so the
+    /// caller re-imports only those whose workout actually reports ascent;
+    /// each drops out of this set as soon as it is repaired.
+    func healthWorkoutIDsMissingElevation(in ids: Set<UUID>) throws -> Set<UUID>
+    func healthWorkoutIDsNeedingDistanceRepair(
+        matching authoritativeDistances: [UUID: Double]
+    ) throws -> Set<UUID>
     @discardableResult
     func importHealthWorkout(
         _ importedWorkout: HealthWalkingWorkoutImport,
@@ -51,10 +63,17 @@ protocol WalkRepository: AnyObject {
     func deleteAllWalks() throws
 }
 
+extension WalkRepository {
+    func deletedHealthWorkoutIDs(in ids: Set<UUID>) throws -> Set<UUID> { [] }
+    func healthWorkoutIDsNeedingDistanceRepair(
+        matching authoritativeDistances: [UUID: Double]
+    ) throws -> Set<UUID> { [] }
+}
+
 @MainActor
 enum PersistenceContainer {
     static func make(isStoredInMemoryOnly: Bool = false) throws -> ModelContainer {
-        let schema = Schema(versionedSchema: PapaStepsSchemaV4.self)
+        let schema = Schema(versionedSchema: PapaStepsSchemaV5.self)
         let configuration = ModelConfiguration(
             "papaSteps",
             schema: schema,
@@ -72,13 +91,30 @@ enum PersistenceContainer {
 
 @MainActor
 final class SwiftDataWalkRepository: WalkRepository {
+    enum StagingError: Error { case unavailable }
+    enum ImportError: Error { case previouslyDeleted }
+    private static let logger = Logger(subsystem: "org.nando.papaSteps", category: "WalkStaging")
     private let modelContainer: ModelContainer
     private let context: ModelContext
+    private let stagingStore: CompletedWalkStagingStore?
+    private let stagingRequired: Bool
+    private let deletionJournal: WalkDeletionJournal?
+    private let deletionJournalRequired: Bool
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    init(modelContainer: ModelContainer) {
+    init(
+        modelContainer: ModelContainer,
+        stagingStore: CompletedWalkStagingStore? = nil,
+        stagingRequired: Bool = false,
+        deletionJournal: WalkDeletionJournal? = nil,
+        deletionJournalRequired: Bool = false
+    ) {
         self.modelContainer = modelContainer
+        self.stagingStore = stagingStore
+        self.stagingRequired = stagingRequired
+        self.deletionJournal = deletionJournal
+        self.deletionJournalRequired = deletionJournalRequired
         context = modelContainer.mainContext
         context.autosaveEnabled = false
     }
@@ -105,6 +141,7 @@ final class SwiftDataWalkRepository: WalkRepository {
         record.checkpointData = nil
         syncTrackPoints(newWalk.trackPoints, with: record, removeMissing: true)
         try context.save()
+        stageCompleted(record)
         return summary(from: record)
     }
 
@@ -138,10 +175,10 @@ final class SwiftDataWalkRepository: WalkRepository {
         record.maximumSustainedSpeed = checkpoint.maximumSustainedSpeed
         record.startAltitude = checkpoint.startAbsoluteAltitude
         record.endAltitude = checkpoint.currentAbsoluteAltitude
-        record.elevationGain = checkpoint.hasRelativeAltitudeSample
+        record.elevationGain = checkpoint.hasRelativeAltitudeSample || checkpoint.hasLocationElevationSample == true
             ? checkpoint.accumulatedAscent : nil
-        record.altitudeSource = checkpoint.altitudeSource
-        record.altitudeQuality = checkpoint.altitudeQuality
+        record.altitudeSource = checkpoint.hasLocationElevationSample == true ? .location : checkpoint.altitudeSource
+        record.altitudeQuality = checkpoint.hasLocationElevationSample == true ? .degraded : checkpoint.altitudeQuality
         record.routeQuality = checkpoint.routeQuality
         record.routeQualityReason = checkpoint.routeQualityReason
         record.acceptedPointCount = checkpoint.acceptedLocationCount
@@ -256,6 +293,9 @@ final class SwiftDataWalkRepository: WalkRepository {
             heartRateCoveredDuration: record.heartRateCoveredDuration,
             heartRateQuality: record.heartRateQuality,
             heartRateSourceName: record.heartRateSourceName,
+            heartRateZones: record.heartRateZonesData.flatMap {
+                try? JSONDecoder().decode(WalkHeartRateZones.self, from: $0)
+            },
             walkingAsymmetryAverage: record.walkingAsymmetryAverage,
             walkingAsymmetrySampleCount: record.walkingAsymmetrySampleCount,
             walkingAsymmetryCoveredDuration: record.walkingAsymmetryCoveredDuration,
@@ -290,7 +330,40 @@ final class SwiftDataWalkRepository: WalkRepository {
         )
     }
 
+    func deletedHealthWorkoutIDs(in ids: Set<UUID>) throws -> Set<UUID> {
+        guard !ids.isEmpty else { return [] }
+        guard let journal = try requireDeletionJournal() else { return [] }
+        return try journal.suppressedHealthWorkoutIDs(in: ids)
+    }
+
     func healthWorkoutIDsAwaitingRoute(in ids: Set<UUID>) throws -> Set<UUID> {
+        var awaitingRoute: Set<UUID> = []
+        for workoutID in ids {
+            guard let record = try fetchRecord(healthKitWorkoutUUID: workoutID),
+                  origin(from: record) == .appleHealth else { continue }
+
+            // Imported routes persist their point count alongside the walk.
+            // A positive count avoids querying the potentially large point table.
+            if record.acceptedPointCount > 0 || record.rejectedPointCount > 0 {
+                continue
+            }
+
+            // Check for one related point in the store instead of loading the
+            // entire route. This fallback also protects older records whose
+            // stored counts may not reflect their actual route.
+            let walkID = record.id
+            var descriptor = FetchDescriptor<WalkTrackPoint>(
+                predicate: #Predicate { $0.walk?.id == walkID }
+            )
+            descriptor.fetchLimit = 1
+            if try context.fetch(descriptor).isEmpty {
+                awaitingRoute.insert(workoutID)
+            }
+        }
+        return awaitingRoute
+    }
+
+    func healthWorkoutIDsMissingElevation(in ids: Set<UUID>) throws -> Set<UUID> {
         guard !ids.isEmpty else { return [] }
         let descriptor = FetchDescriptor<WalkRecord>(
             predicate: #Predicate { $0.healthKitWorkoutUUID != nil }
@@ -298,10 +371,46 @@ final class SwiftDataWalkRepository: WalkRepository {
         return Set(
             try context.fetch(descriptor)
                 .filter {
-                    origin(from: $0) == .appleHealth && $0.trackPoints.isEmpty
+                    origin(from: $0) == .appleHealth && $0.elevationGain == nil
                 }
                 .compactMap(\.healthKitWorkoutUUID)
                 .filter(ids.contains)
+        )
+    }
+
+    private static let distanceRepairToleranceMeters: Double = 0.5
+
+    private static func needsDistanceRepair(
+        storedDistance: Double?,
+        authoritativeDistance: Double
+    ) -> Bool {
+        guard authoritativeDistance.isFinite, authoritativeDistance > 0 else {
+            return false
+        }
+        guard let storedDistance else { return true }
+        return abs(storedDistance - authoritativeDistance) > distanceRepairToleranceMeters
+    }
+
+    func healthWorkoutIDsNeedingDistanceRepair(
+        matching authoritativeDistances: [UUID: Double]
+    ) throws -> Set<UUID> {
+        guard !authoritativeDistances.isEmpty else { return [] }
+        let descriptor = FetchDescriptor<WalkRecord>(
+            predicate: #Predicate { $0.healthKitWorkoutUUID != nil }
+        )
+        return Set(
+            try context.fetch(descriptor).compactMap { record in
+                guard origin(from: record) == .appleHealth,
+                      let workoutID = record.healthKitWorkoutUUID,
+                      let authoritativeDistance = authoritativeDistances[workoutID],
+                      Self.needsDistanceRepair(
+                          storedDistance: record.displayDistance,
+                          authoritativeDistance: authoritativeDistance
+                      ) else {
+                    return nil
+                }
+                return workoutID
+            }
         )
     }
 
@@ -312,14 +421,37 @@ final class SwiftDataWalkRepository: WalkRepository {
         fallbackTimeZoneIdentifier: String
     ) throws -> WalkSummary {
         let workout = importedWorkout.workout
+        guard try !deletedHealthWorkoutIDs(in: [workout.id]).contains(workout.id) else {
+            throw ImportError.previouslyDeleted
+        }
         if let existing = try fetchRecord(healthKitWorkoutUUID: workout.id) {
             // Re-importing is how a walk that arrived before its route gets
             // one. Only an empty route is replaced, so a walk the user already
             // has geometry for is never disturbed.
+            var changed = false
             if existing.trackPoints.isEmpty, !importedWorkout.routePoints.isEmpty {
-                existing.updatedAt = importedAt
                 applyRoutePoints(importedWorkout.routePoints, to: existing)
+                changed = true
+            }
+            // Walks imported before elevation was read carry no gain. Filling
+            // it in on re-import repairs them in place rather than requiring
+            // the user to delete and import each one again.
+            if existing.elevationGain == nil,
+               applyHealthElevation(workout, to: existing) {
+                changed = true
+            }
+            if let distance = workout.distanceMeters,
+               Self.needsDistanceRepair(
+                   storedDistance: existing.displayDistance,
+                   authoritativeDistance: distance
+               ) {
+                applyHealthDistance(workout, to: existing)
+                changed = true
+            }
+            if changed {
+                existing.updatedAt = importedAt
                 try context.save()
+                stageCompleted(existing)
             }
             return summary(from: existing)
         }
@@ -338,14 +470,7 @@ final class SwiftDataWalkRepository: WalkRepository {
         record.movingDuration = workout.movingDuration
         record.pausedDuration = workout.pausedDuration
         record.finalizationStatus = .completed
-        record.displayDistance = workout.distanceMeters
-        record.distanceSource = workout.distanceMeters == nil ? .unavailable : .health
-        record.healthDistance = workout.distanceMeters
-        record.healthDistanceSourceIdentifier = workout.sourceBundleIdentifier
-        record.healthDistanceSourceName = workout.sourceName
-        record.averageSpeed = workout.distanceMeters.flatMap { distance in
-            workout.movingDuration > 0 ? distance / workout.movingDuration : nil
-        }
+        applyHealthDistance(workout, to: record)
         record.altitudeQuality = .unavailable
         record.originRawValue = WalkOrigin.appleHealth.rawValue
         record.healthSourceName = workout.sourceName
@@ -355,8 +480,68 @@ final class SwiftDataWalkRepository: WalkRepository {
         record.healthWorkoutExportStatusRawValue = HealthWorkoutExportStatus.disabled.rawValue
         record.healthEnrichmentStatus = .notRequested
         applyRoutePoints(importedWorkout.routePoints, to: record)
+        // After the route, which owns start/end altitude and the altitude
+        // source it implies.
+        _ = applyHealthElevation(workout, to: record)
+        _ = applyHealthHeartRateZones(workout, to: record)
         try context.save()
+        stageCompleted(record)
         return summary(from: record)
+    }
+
+    private func applyHealthDistance(
+        _ workout: HealthWalkingWorkout,
+        to record: WalkRecord
+    ) {
+        let validDistance = workout.distanceMeters.flatMap {
+            $0.isFinite && $0 > 0 ? $0 : nil
+        }
+        record.displayDistance = validDistance
+        record.distanceSource = validDistance == nil ? .unavailable : .health
+        record.healthDistance = validDistance
+        record.healthDistanceSourceIdentifier = workout.sourceBundleIdentifier
+        record.healthDistanceSourceName = workout.sourceName
+        record.averageSpeed = validDistance.flatMap { distance in
+            record.movingDuration > 0 ? distance / record.movingDuration : nil
+        }
+    }
+
+    /// Stores the workout's time-in-zone breakdown, reporting whether it
+    /// changed anything.
+    ///
+    /// The zones are an extra on top of a walk that is otherwise complete, so
+    /// failing to store them must never cost the walk itself.
+    @discardableResult
+    private func applyHealthHeartRateZones(
+        _ workout: HealthWalkingWorkout,
+        to record: WalkRecord
+    ) -> Bool {
+        guard let zones = workout.heartRateZones,
+              let encoded = try? JSONEncoder().encode(zones) else {
+            return false
+        }
+        record.heartRateZonesData = encoded
+        return true
+    }
+
+    /// Adopts the recording device's own total ascent, reporting whether it
+    /// changed anything.
+    ///
+    /// An imported walk has no sensor stream of its own, so `HKWorkout`
+    /// metadata is the only authoritative ascent for it — and it is the very
+    /// figure Apple Fitness displays, which is the point of showing it. It is
+    /// barometric and device-measured, so it is recorded as good quality
+    /// rather than as an estimate.
+    @discardableResult
+    private func applyHealthElevation(
+        _ workout: HealthWalkingWorkout,
+        to record: WalkRecord
+    ) -> Bool {
+        guard let ascent = workout.elevationAscendedMeters else { return false }
+        record.elevationGain = ascent
+        record.altitudeSource = .barometer
+        record.altitudeQuality = .good
+        return true
     }
 
     /// Writes an Apple Health route and every field derived from it.
@@ -367,15 +552,17 @@ final class SwiftDataWalkRepository: WalkRepository {
         _ routePoints: [NewTrackPoint],
         to record: WalkRecord
     ) {
-        record.startAltitude = routePoints.first?.altitude
-        record.endAltitude = routePoints.last?.altitude
-        record.altitudeSource = routePoints.isEmpty ? .unavailable : .location
-        record.routeQuality = routePoints.count >= 2 ? .good : .unavailable
-        record.routeQualityReason = routePoints.count >= 2
+        var seenIDs = Set<UUID>()
+        let uniquePoints = routePoints.filter { seenIDs.insert($0.id).inserted }
+        record.startAltitude = uniquePoints.first?.altitude
+        record.endAltitude = uniquePoints.last?.altitude
+        record.altitudeSource = uniquePoints.isEmpty ? .unavailable : .location
+        record.routeQuality = uniquePoints.count >= 2 ? .good : .unavailable
+        record.routeQualityReason = uniquePoints.count >= 2
             ? nil : .insufficientPoints
-        record.acceptedPointCount = routePoints.count
+        record.acceptedPointCount = uniquePoints.count
         record.rejectedPointCount = 0
-        syncTrackPoints(routePoints, with: record, removeMissing: true)
+        syncTrackPoints(uniquePoints, with: record, removeMissing: true)
     }
 
     func updateHealthEnrichmentStatus(
@@ -387,6 +574,7 @@ final class SwiftDataWalkRepository: WalkRepository {
         record.healthEnrichmentStatus = status
         record.healthEnrichmentError = errorMessage
         try context.save()
+        stageCompleted(record)
     }
 
     @discardableResult
@@ -415,9 +603,18 @@ final class SwiftDataWalkRepository: WalkRepository {
         record.healthSteps = enrichment.steps.value.map { Int($0.rounded()) }
         record.healthStepSourceIdentifier = enrichment.steps.sourceIdentifier
         record.healthStepSourceName = enrichment.steps.sourceName
-        record.healthDistance = enrichment.distance.value
-        record.healthDistanceSourceIdentifier = enrichment.distance.sourceIdentifier
-        record.healthDistanceSourceName = enrichment.distance.sourceName
+        if origin(from: record) == .appleHealth {
+            if let enrichedDistance = enrichment.distance.value,
+               enrichment.distance.isAuthoritative || record.healthDistance == nil {
+                record.healthDistance = enrichedDistance
+                record.healthDistanceSourceIdentifier = enrichment.distance.sourceIdentifier
+                record.healthDistanceSourceName = enrichment.distance.sourceName
+            }
+        } else {
+            record.healthDistance = enrichment.distance.value
+            record.healthDistanceSourceIdentifier = enrichment.distance.sourceIdentifier
+            record.healthDistanceSourceName = enrichment.distance.sourceName
+        }
 
         reconcileCanonicalMetrics(record)
         record.healthEnrichmentStatus = .completed
@@ -425,6 +622,7 @@ final class SwiftDataWalkRepository: WalkRepository {
         record.healthEnrichedAt = enrichment.enrichedAt
         record.updatedAt = enrichment.enrichedAt
         try context.save()
+        stageCompleted(record)
         return try fetchDetail(id: id)
     }
 
@@ -442,21 +640,233 @@ final class SwiftDataWalkRepository: WalkRepository {
             record.healthKitWorkoutUUID = workoutUUID
         }
         try context.save()
+        stageCompleted(record)
         return try fetchDetail(id: id)
     }
 
     func deleteWalk(id: UUID) throws {
         guard let record = try fetchRecord(id: id) else { return }
-        context.delete(record)
-        try context.save()
+        let journal = try requireDeletionJournal()
+        let operation = try journal?.prepare(deletionIntents(for: [record]))
+        do {
+            try requireStagingStore()?.remove(id: id)
+            context.delete(record)
+            try context.save()
+        } catch {
+            context.rollback()
+            resolveDeletion(journal, operation: operation)
+            throw error
+        }
+        resolveDeletion(journal, operation: operation)
     }
 
     func deleteAllWalks() throws {
         let records = try context.fetch(FetchDescriptor<WalkRecord>())
-        for record in records {
-            context.delete(record)
+        let journal = try requireDeletionJournal()
+        let operation = try journal?.prepare(deletionIntents(for: records))
+        do {
+            try requireStagingStore()?.removeAll()
+            for record in records { context.delete(record) }
+            try context.save()
+        } catch {
+            context.rollback()
+            resolveDeletion(journal, operation: operation)
+            throw error
         }
-        try context.save()
+        resolveDeletion(journal, operation: operation)
+    }
+
+    private func deletionIntents(for records: [WalkRecord]) -> [WalkDeletionIntent] {
+        records.filter { $0.finalizationStatus == .completed }.map {
+            WalkDeletionIntent(walkID: $0.id, healthWorkoutID: $0.healthKitWorkoutUUID)
+        }
+    }
+
+    private func requireDeletionJournal() throws -> WalkDeletionJournal? {
+        if deletionJournalRequired && deletionJournal == nil { throw StagingError.unavailable }
+        return deletionJournal
+    }
+
+    private func resolveDeletion(_ journal: WalkDeletionJournal?, operation: UUID?) {
+        do {
+            try journal?.resolve(operation)
+        } catch {
+            // Source deletion is already committed, or was rolled back. Keep
+            // the pending journal entry for startup/foreground recovery.
+            Self.logger.error("Walk deletion recovery failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func requireStagingStore() throws -> CompletedWalkStagingStore? {
+        if stagingRequired && stagingStore == nil { throw StagingError.unavailable }
+        return stagingStore
+    }
+
+    private func stageCompleted(_ record: WalkRecord) {
+        guard let stagingStore else { return }
+        do {
+            try stagingStore.stage(record)
+        } catch {
+            // Recording succeeded locally; the next reconciliation retries staging.
+            Self.logger.error("Completed walk staging failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Rebuild the local mirror after launch or a failed staging write. Work is
+    /// yielded between walks so a large history does not monopolize the UI.
+    func reconcileStaging() async throws {
+        guard let stagingStore = try requireStagingStore() else { return }
+        let records = try context.fetch(FetchDescriptor<WalkRecord>())
+        let ids = Set(records.filter {
+            $0.finalizationStatus == .completed && $0.endDate != nil
+        }.map(\.id))
+        try stagingStore.removeMissing(keeping: ids)
+        for id in ids {
+            try Task.checkCancellation()
+            if let record = try fetchRecord(id: id) {
+                try stagingStore.stage(record)
+            }
+            await Task.yield()
+        }
+    }
+
+    enum IncomingSyncError: Error {
+        case existingWalk(UUID)
+        case existingHealthWorkout(UUID)
+        case duplicateRoutePoint(UUID)
+        case unsupportedSchema(Int)
+        case invalidSnapshot(UUID)
+    }
+
+    func completedSnapshotsForSync() throws -> [CompletedWalkSnapshot] {
+        try context.fetch(FetchDescriptor<WalkRecord>())
+            .compactMap(CompletedWalkSnapshot.init(record:))
+    }
+
+    /// Returns local completed walks and protected unfinished walks matching a
+    /// remote deletion. Unfinished walks are never deleted by the receiver.
+    func syncDeletionMatches(
+        _ identities: Set<CompletedWalkSyncIdentity>
+    ) throws -> (completed: [UUID], unfinished: [UUID]) {
+        let records = try context.fetch(FetchDescriptor<WalkRecord>())
+        let matches = records.filter { record in
+            identities.contains(.walk(record.id)) || record.healthKitWorkoutUUID.map {
+                identities.contains(.healthWorkout($0))
+            } == true
+        }
+        return (
+            matches.filter { $0.finalizationStatus == .completed }.map(\.id),
+            matches.filter { $0.finalizationStatus != .completed }.map(\.id)
+        )
+    }
+
+    /// Imports only a new completed record. Existing walks, including drafts,
+    /// and route-point ID collisions are never overwritten.
+    func insertIncomingSnapshot(_ snapshot: CompletedWalkSnapshot) throws {
+        guard snapshot.formatVersion == CompletedWalkSnapshot.currentFormatVersion,
+              snapshot.endDate != nil else {
+            throw IncomingSyncError.invalidSnapshot(snapshot.id)
+        }
+        guard snapshot.schemaVersion <= 5 else {
+            throw IncomingSyncError.unsupportedSchema(snapshot.schemaVersion)
+        }
+        guard try fetchRecord(id: snapshot.id) == nil else {
+            throw IncomingSyncError.existingWalk(snapshot.id)
+        }
+        if let healthID = snapshot.healthKitWorkoutUUID,
+           try fetchRecord(healthKitWorkoutUUID: healthID) != nil {
+            throw IncomingSyncError.existingHealthWorkout(healthID)
+        }
+        var pointIDs = Set<UUID>()
+        for point in snapshot.trackPoints {
+            guard pointIDs.insert(point.id).inserted else {
+                throw IncomingSyncError.duplicateRoutePoint(point.id)
+            }
+        }
+        // Check in bounded batches; point IDs are unique across the local store.
+        let ids = Array(pointIDs)
+        for start in stride(from: 0, to: ids.count, by: 200) {
+            let batch = Array(ids[start..<min(start + 200, ids.count)])
+            var descriptor = FetchDescriptor<WalkTrackPoint>(
+                predicate: #Predicate { batch.contains($0.id) }
+            )
+            descriptor.fetchLimit = 1
+            if let collision = try context.fetch(descriptor).first {
+                throw IncomingSyncError.duplicateRoutePoint(collision.id)
+            }
+        }
+        let record = makeRecord(
+            id: snapshot.id, createdAt: snapshot.createdAt,
+            startDate: snapshot.startDate, timeZoneIdentifier: snapshot.timeZoneIdentifier
+        )
+        record.schemaVersion = snapshot.schemaVersion
+        record.updatedAt = snapshot.updatedAt
+        record.endDate = snapshot.endDate
+        record.elapsedDuration = snapshot.elapsedDuration
+        record.movingDuration = snapshot.movingDuration
+        record.pausedDuration = snapshot.pausedDuration
+        record.displayDistance = snapshot.displayDistance
+        record.distanceSource = snapshot.distanceSource
+        record.routeDistance = snapshot.routeDistance
+        record.pedometerDistance = snapshot.pedometerDistance
+        record.healthDistance = snapshot.healthDistance
+        record.healthDistanceSourceIdentifier = snapshot.healthDistanceSourceIdentifier
+        record.healthDistanceSourceName = snapshot.healthDistanceSourceName
+        record.displaySteps = snapshot.displaySteps
+        record.stepSource = snapshot.stepSource
+        record.motionSteps = snapshot.motionSteps
+        record.healthSteps = snapshot.healthSteps
+        record.healthStepSourceIdentifier = snapshot.healthStepSourceIdentifier
+        record.healthStepSourceName = snapshot.healthStepSourceName
+        record.averageSpeed = snapshot.averageSpeed
+        record.maximumSustainedSpeed = snapshot.maximumSustainedSpeed
+        record.startAltitude = snapshot.startAltitude
+        record.endAltitude = snapshot.endAltitude
+        record.elevationGain = snapshot.elevationGain
+        record.elevationLoss = snapshot.elevationLoss
+        record.altitudeSource = snapshot.altitudeSource
+        record.altitudeQuality = snapshot.altitudeQuality
+        record.averageHeartRate = snapshot.averageHeartRate
+        record.heartRateSampleCount = snapshot.heartRateSampleCount
+        record.heartRateCoveredDuration = snapshot.heartRateCoveredDuration
+        record.heartRateQuality = snapshot.heartRateQuality
+        record.heartRateSourceIdentifier = snapshot.heartRateSourceIdentifier
+        record.heartRateSourceName = snapshot.heartRateSourceName
+        record.heartRateZonesData = snapshot.heartRateZonesData
+        record.walkingAsymmetryAverage = snapshot.walkingAsymmetryAverage
+        record.walkingAsymmetrySampleCount = snapshot.walkingAsymmetrySampleCount
+        record.walkingAsymmetryCoveredDuration = snapshot.walkingAsymmetryCoveredDuration
+        record.walkingAsymmetryQuality = snapshot.walkingAsymmetryQuality
+        record.walkingAsymmetrySourceIdentifier = snapshot.walkingAsymmetrySourceIdentifier
+        record.walkingAsymmetrySourceName = snapshot.walkingAsymmetrySourceName
+        record.routeQuality = snapshot.routeQuality
+        record.routeQualityReason = snapshot.routeQualityReason
+        record.acceptedPointCount = snapshot.acceptedPointCount
+        record.rejectedPointCount = snapshot.rejectedPointCount
+        record.originRawValue = snapshot.originRawValue
+        record.healthSourceName = snapshot.healthSourceName
+        record.healthSourceBundleIdentifier = snapshot.healthSourceBundleIdentifier
+        record.healthImportedAt = snapshot.healthImportedAt
+        record.healthKitWorkoutUUID = snapshot.healthKitWorkoutUUID
+        record.healthWorkoutExportStatusRawValue = snapshot.healthWorkoutExportStatusRawValue
+        record.healthWorkoutExportError = snapshot.healthWorkoutExportError
+        record.healthEnrichmentStatus = snapshot.healthEnrichmentStatus
+        record.healthEnrichmentError = snapshot.healthEnrichmentError
+        record.healthEnrichedAt = snapshot.healthEnrichedAt
+        record.eligibilityRulesVersion = snapshot.eligibilityRulesVersion
+        record.finalizationStatus = .completed
+        record.recoveryNote = nil
+        record.recoveryState = nil
+        record.recoveryCause = nil
+        record.checkpointData = nil
+        syncTrackPoints(snapshot.trackPoints, with: record, removeMissing: true)
+        do {
+            try context.save()
+        } catch {
+            context.rollback()
+            throw error
+        }
+        stageCompleted(record)
     }
 
     private func makeRecord(
@@ -510,9 +920,7 @@ final class SwiftDataWalkRepository: WalkRepository {
         removeMissing: Bool
     ) {
         let desiredIDs = Set(newPoints.map(\.id))
-        let existingByID = Dictionary(
-            uniqueKeysWithValues: record.trackPoints.map { ($0.id, $0) }
-        )
+        var existingIDs = Set(record.trackPoints.map(\.id))
 
         if removeMissing {
             for point in record.trackPoints where !desiredIDs.contains(point.id) {
@@ -520,7 +928,7 @@ final class SwiftDataWalkRepository: WalkRepository {
             }
         }
 
-        for newPoint in newPoints where existingByID[newPoint.id] == nil {
+        for newPoint in newPoints where existingIDs.insert(newPoint.id).inserted {
             let point = WalkTrackPoint(
                 id: newPoint.id,
                 timestamp: newPoint.timestamp,

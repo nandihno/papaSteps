@@ -86,6 +86,63 @@ struct WalkHealthStoreTests {
         #expect(setup.store.lastMessage?.contains("Core walk data is unchanged") == true)
     }
 
+    @Test
+    func refreshingHealthInsightsOnImportedWalkRestoresAuthoritativeWorkoutDistance() async throws {
+        let container = try PersistenceContainer.make(isStoredInMemoryOnly: true)
+        let repository = SwiftDataWalkRepository(modelContainer: container)
+        let client = FakeHealthCapabilityClient()
+        let preferences = FakeHealthPreferences(insightsRequested: true)
+        let store = WalkHealthStore(
+            client: client,
+            preferences: preferences,
+            repository: repository,
+            now: { Date(timeIntervalSince1970: 1_800_010_000) }
+        )
+
+        let workoutID = UUID()
+        let staleWorkout = HealthWalkingWorkout(
+            id: workoutID,
+            startDate: start,
+            endDate: start.addingTimeInterval(5_417),
+            movingDuration: 5_415,
+            distanceMeters: 5_600,
+            sourceName: "Apple Watch",
+            sourceBundleIdentifier: "com.apple.health",
+            timeZoneIdentifier: "Australia/Melbourne"
+        )
+        let imported = try repository.importHealthWorkout(
+            HealthWalkingWorkoutImport(workout: staleWorkout, routePoints: []),
+            importedAt: start.addingTimeInterval(6_000),
+            fallbackTimeZoneIdentifier: "UTC"
+        )
+        #expect(imported.displayDistance == 5_600)
+
+        let authoritativeWorkout = HealthWalkingWorkout(
+            id: workoutID,
+            startDate: start,
+            endDate: start.addingTimeInterval(5_417),
+            movingDuration: 5_415,
+            distanceMeters: 7_370,
+            sourceName: "Apple Watch",
+            sourceBundleIdentifier: "com.apple.health",
+            timeZoneIdentifier: "Australia/Melbourne"
+        )
+        client.walkingWorkoutCandidates = [authoritativeWorkout]
+        client.walkingWorkoutImports[workoutID] = HealthWalkingWorkoutImport(
+            workout: authoritativeWorkout,
+            routePoints: []
+        )
+        client.distanceObservations = [
+            observation(source: "iphone", name: "iPhone", value: 5_600)
+        ]
+
+        let refreshed = await store.enrichWalk(id: imported.id)
+
+        #expect(refreshed?.summary.displayDistance == 7_370)
+        #expect(refreshed?.healthDistance == 7_370)
+        #expect(refreshed?.summary.averageSpeed == 7_370.0 / 5_415.0)
+    }
+
     private func makeSetup(
         insightsRequested: Bool,
         workoutExportEnabled: Bool = false

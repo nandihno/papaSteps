@@ -19,6 +19,7 @@ protocol WalkMotionProviding: AnyObject {
     var authorizationState: PermissionAuthorizationState { get }
     var stepCountingAvailable: Bool { get }
     var pedometerDistanceAvailable: Bool { get }
+    var floorCountingAvailable: Bool { get }
     var relativeAltitudeAvailable: Bool { get }
     var absoluteAltitudeAvailable: Bool { get }
 

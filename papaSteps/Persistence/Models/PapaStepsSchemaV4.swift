@@ -217,6 +217,3 @@ enum PapaStepsSchemaV4: VersionedSchema {
         }
     }
 }
-
-typealias WalkRecord = PapaStepsSchemaV4.WalkRecord
-typealias WalkTrackPoint = PapaStepsSchemaV4.WalkTrackPoint

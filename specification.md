@@ -139,7 +139,16 @@ Reduced accuracy is recorded in the walk's route-quality metadata so that a late
 - Use relative barometric altitude as the preferred ascent signal because raw GPS altitude is noisy.
 - Low-pass filter the stream and accumulate only confirmed positive changes that exceed a configurable noise/hysteresis band.
 - Do not count pressure drift while stationary as climbed elevation.
+- Rebase the altitude reference only on a *positive* stop: an explicit pause, or a medium/high-confidence stationary/cycling/automotive classification that no newer step or walking-speed fix has superseded. Quiet sensors are not a stop. Movement-evidence windows must not gate ascent at all: the live pedometer callbacks that carry that evidence stop arriving once the phone is pocketed and the process is suspended, so any such window discards every climb made with the screen off, which is most of a real walk. Because activity updates arrive only on change, a stop classification stands until movement supersedes it rather than ageing out on a timer. Drift between an unobserved stop and the next classification is left to the ascent hysteresis; physical-device drift validation remains required.
+- If relative altitude has never arrived, reports an error, or is silent for more than 30 seconds, use accepted full-accuracy route samples with positive vertical accuracy no worse than 10 metres. Smooth GPS altitude and require a change of at least 3 metres or twice the larger reference/current vertical uncertainty, whichever is greater. Reject implausible vertical jumps. GPS is an estimate and cannot reliably resolve individual steps or small stair flights.
+- Where neither live source observed as much ascent as `CMPedometer` flights climbed over the same interval, report the floor count instead, credited at 3 metres per flight. Floors are the only ascent evidence that survives suspension: `CMAltimeter` has no historical query, while `queryPedometerData` reports flights for any past window whether or not the app was awake. Floors are barometric but coarse, so a walk that leans on them is marked approximate and shown as "Estimated from flights climbed". Zero floors never fabricate a gain.
+- A barometer sample arriving after a GPS fallback reclaims the source: clear the GPS baseline and its approximate marking, keeping the ascent already credited. Do not leave a walk labelled "Estimated from GPS" because one GPS sample was taken while the barometer warmed up.
+- Keep one accumulated ascent total in metres across source changes. Rebase after pause, recovery, a route gap, invalid GPS altitude, or switching between GPS and barometer; never count an offset between sources as a climb. A walk that uses GPS fallback is marked approximate and shown as "Estimated from GPS". If neither source supplies usable altitude, retain an unavailable value rather than fabricating zero.
+- **A walk imported from Apple Health takes its ascent from the workout, not from the sensors.** An imported walk has no live sensor stream to derive gain from, so `HKMetadataKeyElevationAscended` is its only authoritative source — and it is the figure Apple Fitness displays, which is the point of showing it. Read it as an `HKQuantity`, checking unit compatibility rather than assuming metres, and record it as barometric and good quality: it was measured by the recording device, not estimated here. Absent metadata leaves the gain unavailable; never derive one from workout duration or distance.
+- Imported walks stored before elevation was read must be repairable in place. Re-importing repairs them, and the auto-importer re-imports a walk whose stored gain is missing *and* whose workout reports one, so each drops out of scope as soon as it is fixed. A workout that genuinely has no ascent metadata is never retried. A repair refreshes History but is not counted or announced as an import.
 - Preserve raw start/end altitude, relative change, accumulated ascent, source, and quality so the algorithm can evolve without corrupting old walks.
+
+**A blocked barometer must not read as absent hardware.** When relative altitude is unavailable, the reason shown must distinguish missing Motion & Fitness authorization from an iPhone without a barometer (§5.3). "Not supported on this device" sends the user looking for the wrong fix when the sensor is present and merely blocked.
 
 **Relative altitude is measured from the moment updates start.** `CMAltimeter.startRelativeAltitudeUpdates` reports change relative to the point at which that call was made, so every stop and restart of the stream resets the reported baseline to zero. If pause stops altimeter updates and resume restarts them, previously accumulated ascent is silently discarded and the walk under-reports every climb that preceded a pause.
 
@@ -346,6 +355,20 @@ Use an explicit cascade delete from `WalkRecord` to track points and an explicit
 `WalkAnalyticsService` consumes summary snapshots, not SwiftUI views or live sensor services. It calculates daily/weekly aggregates, streaks, baselines, personal bests, and comparison text. Start with on-demand calculations; add cached aggregate models only if profiling demonstrates a need.
 
 ## 11. Permissions, capabilities, and privacy
+
+### Completed walk retention
+
+- Keep completed walks for five calendar months after their end time, calculated
+  using the device's current calendar and time zone. A completed walk is
+  eligible for removal when its end time is strictly earlier than the cutoff.
+- On launch and foreground, delete eligible papaSteps and imported Health walks
+  from the local store, including their route points. Unfinished, interrupted,
+  and recoverable walks are excluded. Apple Health data is never deleted.
+- History and progress reflect retained local walks; personal bests and
+  achievements are consequently limited to that retained history. Existing
+  Health imports cover a shorter window and must not restore expired walks.
+- Run cleanup away from the UI context and refresh the visible history and
+  progress after deletion. Failure must leave cleanup retryable.
 
 ### 11.1 Required project configuration
 

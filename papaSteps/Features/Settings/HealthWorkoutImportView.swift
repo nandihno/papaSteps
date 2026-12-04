@@ -31,13 +31,13 @@ struct HealthWorkoutImportView: View {
                                 )
                             }
                             .buttonStyle(.plain)
-                            .disabled(item.isImported || store.isImporting)
+                            .disabled(!item.isSelectable || store.isImporting)
                             .accessibilityIdentifier("health.import.workout.\(item.id.uuidString)")
                         }
                     } header: {
                         Text("Last 90 days")
                     } footer: {
-                        Text("Workouts already exported by papaSteps are omitted. Imported copies remain in Apple Health if you later delete them from papaSteps.")
+                        Text("Workouts already exported by papaSteps are omitted. Deleted walks remain in Apple Health but cannot currently be imported again into papaSteps.")
                     }
 
                     if let message = store.message {
@@ -133,7 +133,11 @@ private struct HealthWorkoutImportRow: View {
 
             Spacer()
 
-            if item.isImported {
+            if item.isDeleted {
+                Text("Deleted")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.textSecondary)
+            } else if item.isImported {
                 Text("Imported")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Color.signalGood)
@@ -145,6 +149,7 @@ private struct HealthWorkoutImportRow: View {
     }
 
     private var accessibilityValue: String {
+        if item.isDeleted { return "Deleted from papaSteps, cannot currently be imported again" }
         if item.isImported { return "Already imported" }
         if item.isAwaitingRoute {
             return isSelected
@@ -155,6 +160,7 @@ private struct HealthWorkoutImportRow: View {
     }
 
     private var selectionImage: String {
+        if item.isDeleted { return "trash" }
         if item.isImported { return WalkSymbol.good }
         return isSelected ? WalkSymbol.good : "circle"
     }

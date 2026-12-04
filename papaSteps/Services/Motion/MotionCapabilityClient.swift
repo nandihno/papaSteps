@@ -41,6 +41,10 @@ final class LiveMotionCapabilityClient: MotionCapabilityProviding, WalkMotionPro
         CMPedometer.isDistanceAvailable()
     }
 
+    var floorCountingAvailable: Bool {
+        CMPedometer.isFloorCountingAvailable()
+    }
+
     var relativeAltitudeAvailable: Bool {
         CMAltimeter.isRelativeAltitudeAvailable()
     }
@@ -134,6 +138,21 @@ final class LiveMotionCapabilityClient: MotionCapabilityProviding, WalkMotionPro
     func startWalkUpdates(from startDate: Date) -> AsyncStream<WalkMotionEvent> {
         stopWalkUpdates()
         let relativeStreamID = UUID()
+        // A barometer that is present but blocked by Motion & Fitness reports
+        // exactly like absent hardware, and "not supported on this device"
+        // sends the user looking for the wrong fix (§5.3 three states).
+        let unavailableReason = switch authorizationState {
+        case .authorized where CMAltimeter.isRelativeAltitudeAvailable():
+            "Relative altitude stopped reporting."
+        case .authorized:
+            "This iPhone has no barometer, so elevation gain cannot be measured."
+        case .denied, .restricted:
+            "Motion & Fitness access is off, so elevation gain cannot be measured."
+        case .notDetermined:
+            "Motion & Fitness access has not been granted yet."
+        case .unavailable:
+            "Relative altitude is unavailable on this device."
+        }
 
         return AsyncStream { continuation in
             walkContinuation = continuation
@@ -155,7 +174,8 @@ final class LiveMotionCapabilityClient: MotionCapabilityProviding, WalkMotionPro
                             cumulativeSteps: data.numberOfSteps.intValue,
                             cumulativeDistance: data.distance?.doubleValue,
                             currentPace: data.currentPace?.doubleValue,
-                            currentCadence: data.currentCadence?.doubleValue
+                            currentCadence: data.currentCadence?.doubleValue,
+                            cumulativeFloorsAscended: data.floorsAscended?.intValue
                         )
                         continuation.yield(.pedometer(sample))
                     } else if error != nil {
@@ -184,17 +204,12 @@ final class LiveMotionCapabilityClient: MotionCapabilityProviding, WalkMotionPro
                         )
                     } else if error != nil {
                         continuation.yield(
-                            .unavailable(.relativeAltitude, "Relative altitude is unavailable.")
+                            .unavailable(.relativeAltitude, unavailableReason)
                         )
                     }
                 }
             } else {
-                continuation.yield(
-                    .unavailable(
-                        .relativeAltitude,
-                        "Relative altitude is not supported on this device."
-                    )
-                )
+                continuation.yield(.unavailable(.relativeAltitude, unavailableReason))
             }
 
             if absoluteAltitudeAvailable {
@@ -262,7 +277,8 @@ final class LiveMotionCapabilityClient: MotionCapabilityProviding, WalkMotionPro
                             cumulativeSteps: data.numberOfSteps.intValue,
                             cumulativeDistance: data.distance?.doubleValue,
                             currentPace: data.currentPace?.doubleValue,
-                            currentCadence: data.currentCadence?.doubleValue
+                            currentCadence: data.currentCadence?.doubleValue,
+                            cumulativeFloorsAscended: data.floorsAscended?.intValue
                         )
                     )
                 } else {
@@ -457,6 +473,7 @@ final class FakeMotionCapabilityClient: MotionCapabilityProviding, WalkMotionPro
 
     var stepCountingAvailable: Bool { true }
     var pedometerDistanceAvailable: Bool { true }
+    var floorCountingAvailable: Bool { true }
     var relativeAltitudeAvailable: Bool { true }
     var absoluteAltitudeAvailable: Bool { true }
 

@@ -77,11 +77,13 @@ struct AppRootView: View {
 #endif
             .task {
                 await dependencies.walkSessionStore.refreshExternalExperienceState()
+                await dependencies.pruneExpiredWalks()
             }
             .onChange(of: scenePhase) { _, newPhase in
                 Task {
                     if newPhase == .active {
                         await dependencies.walkSessionStore.reconcileAfterForeground()
+                        await dependencies.pruneExpiredWalks()
                         // Covers walks that landed in Health while the app was
                         // terminated and never got a background wake.
                         await dependencies.healthWorkoutAutoImporter.runCatchUpPass()

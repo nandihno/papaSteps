@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import OSLog
 import SwiftData
 
 @MainActor
@@ -9,6 +10,7 @@ private final class WalkSessionStoreReference {
 
 @MainActor
 final class AppDependencies {
+    private static let logger = Logger(subsystem: "org.nando.papaSteps", category: "WalkStaging")
     let modelContainer: ModelContainer
     let walkRepository: any WalkRepository
     let walkSessionStore: WalkSessionStore
@@ -19,8 +21,15 @@ final class AppDependencies {
     let healthWorkoutImportStore: HealthWorkoutImportStore
     let healthWorkoutAutoImporter: HealthWorkoutAutoImporter
     let walkDisplayPreferences: WalkDisplayPreferences
+    let walkRetentionManager: WalkRetentionManager
     let activityActionHandler: WalkActivityActionHandler?
     let startWalkActionHandler: WalkStartActionHandler?
+    private let stagingStore: CompletedWalkStagingStore?
+    private let stagingRepository: SwiftDataWalkRepository?
+    private let stagingRequired: Bool
+    private let deletionJournal: WalkDeletionJournal?
+    private var stagingTask: Task<Void, Never>?
+    private var isPruning = false
 #if DEBUG
     let sensorDiagnosticsStore: SensorDiagnosticsStore
 #endif
@@ -36,9 +45,17 @@ final class AppDependencies {
         walkDisplayPreferences: WalkDisplayPreferences = WalkDisplayPreferences(),
         activityActionHandler: WalkActivityActionHandler? = nil,
         startWalkActionHandler: WalkStartActionHandler? = nil,
-        sensorDiagnosticsStore: SensorDiagnosticsStore? = nil
+        sensorDiagnosticsStore: SensorDiagnosticsStore? = nil,
+        stagingStore: CompletedWalkStagingStore? = nil,
+        stagingRequired: Bool = false,
+        deletionJournal: WalkDeletionJournal? = nil
     ) {
         self.modelContainer = modelContainer
+        self.stagingStore = stagingStore
+        self.stagingRepository = walkRepository as? SwiftDataWalkRepository
+        self.stagingRequired = stagingRequired
+        self.deletionJournal = deletionJournal
+        walkRetentionManager = WalkRetentionManager(container: modelContainer)
         self.walkRepository = walkRepository
         self.walkSessionStore = walkSessionStore
         self.walkHealthStore = walkHealthStore
@@ -66,9 +83,97 @@ final class AppDependencies {
 #endif
     }
 
+    func pruneExpiredWalks() async {
+        guard !isPruning else { return }
+        isPruning = true
+        defer { isPruning = false }
+        stagingTask?.cancel()
+        await stagingTask?.value
+        stagingTask = nil
+        let now = Date()
+        var retentionOperation: UUID?
+        var eligibleIDs: Set<UUID>?
+        if stagingRequired {
+            do {
+                guard let stagingStore, let deletionJournal else {
+                    throw SwiftDataWalkRepository.StagingError.unavailable
+                }
+                try deletionJournal.recoverPending()
+                if let cutoff = WalkRetentionPolicy().cutoff(at: now) {
+                    let source = ModelContext(modelContainer)
+                    let expired = try source.fetch(FetchDescriptor<WalkRecord>()).filter {
+                        $0.finalizationStatus == .completed && ($0.endDate.map { $0 < cutoff } ?? false)
+                    }
+                    eligibleIDs = Set(expired.map(\.id))
+                    retentionOperation = try deletionJournal.prepare(expired.map {
+                        WalkDeletionIntent(walkID: $0.id, healthWorkoutID: $0.healthKitWorkoutUUID)
+                    })
+                    try stagingStore.removeExpired(before: cutoff)
+                }
+            } catch {
+                // The source store was not changed, so any prepared intent is
+                // cancelled by resolving it against the still-present walks.
+                try? deletionJournal?.resolve(retentionOperation)
+                Self.logger.error("Staged walk retention failed: \(error.localizedDescription, privacy: .public)")
+                return
+            }
+        }
+        let expired = await walkRetentionManager.prune(at: now, eligibleIDs: eligibleIDs)
+        do {
+            try deletionJournal?.resolve(retentionOperation)
+        } catch {
+            // The intent remains durable and is checked again on foreground.
+            Self.logger.error("Retention deletion recovery failed: \(error.localizedDescription, privacy: .public)")
+        }
+        if !expired.isEmpty {
+            do {
+                for id in expired { try stagingStore?.remove(id: id) }
+            } catch {
+                Self.logger.error("Staged walk cleanup failed: \(error.localizedDescription, privacy: .public)")
+            }
+            walkHistoryStore.removeExpiredWalks(expired)
+            progressStore.refresh()
+        }
+        if stagingRequired, let stagingRepository {
+            stagingTask = Task {
+                do {
+                    try await stagingRepository.reconcileStaging()
+                } catch is CancellationError {
+                    // Foreground retention starts a fresh pass.
+                } catch {
+                    Self.logger.error("Completed walk reconciliation failed: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+        }
+    }
+
     static func live() throws -> AppDependencies {
         let modelContainer = try PersistenceContainer.make()
-        let repository = SwiftDataWalkRepository(modelContainer: modelContainer)
+        let stagingStore: CompletedWalkStagingStore?
+        do {
+            stagingStore = CompletedWalkStagingStore(container: try CompletedWalkStagingContainer.make())
+        } catch {
+            Self.logger.error("Completed walk store could not open: \(error.localizedDescription, privacy: .public)")
+            stagingStore = nil
+        }
+        let deletionJournal: WalkDeletionJournal?
+        do {
+            let ledger = CompletedWalkSyncLedger(container: try CompletedWalkSyncLedgerContainer.make())
+            let journal = WalkDeletionJournal(
+                container: try WalkDeletionJournalContainer.make(),
+                sourceContainer: modelContainer,
+                ledger: ledger
+            )
+            try journal.recoverPending()
+            deletionJournal = journal
+        } catch {
+            Self.logger.error("Walk deletion journal could not open: \(error.localizedDescription, privacy: .public)")
+            deletionJournal = nil
+        }
+        let repository = SwiftDataWalkRepository(
+            modelContainer: modelContainer, stagingStore: stagingStore, stagingRequired: true,
+            deletionJournal: deletionJournal, deletionJournalRequired: true
+        )
         let healthClient = LiveHealthCapabilityClient()
         let healthPreferences = LiveHealthPreferences()
         let walkHealthStore = WalkHealthStore(
@@ -139,7 +244,10 @@ final class AppDependencies {
             tabRouter: tabRouter,
             activityActionHandler: actionHandler,
             startWalkActionHandler: startHandler,
-            sensorDiagnosticsStore: sensorDiagnosticsStore
+            sensorDiagnosticsStore: sensorDiagnosticsStore,
+            stagingStore: stagingStore,
+            stagingRequired: true,
+            deletionJournal: deletionJournal
         )
         // Registered here rather than from a view: a HealthKit background launch
         // wakes the app without necessarily rendering a scene.

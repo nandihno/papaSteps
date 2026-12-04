@@ -37,6 +37,14 @@ final class WalkHistoryStore {
         )) ?? []
     }
 
+    func removeExpiredWalks(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        summaries.removeAll { ids.contains($0.id) }
+        for id in ids {
+            routePreviews[id] = nil
+        }
+    }
+
     func detail(id: UUID) -> WalkDetail? {
         do {
             errorMessage = nil

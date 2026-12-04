@@ -49,17 +49,20 @@ struct HealthWorkoutAutoImporterTests {
 
     private static func makeWorkout(
         startedAt: Date,
-        duration: TimeInterval = 600
+        duration: TimeInterval = 600,
+        id: UUID = UUID(),
+        elevationAscendedMeters: Double? = nil
     ) -> HealthWalkingWorkout {
         HealthWalkingWorkout(
-            id: UUID(),
+            id: id,
             startDate: startedAt,
             endDate: startedAt.addingTimeInterval(duration),
             movingDuration: duration * 0.9,
             distanceMeters: 900,
             sourceName: "Apple Watch",
             sourceBundleIdentifier: "com.apple.health",
-            timeZoneIdentifier: nil
+            timeZoneIdentifier: nil,
+            elevationAscendedMeters: elevationAscendedMeters
         )
     }
 
@@ -160,6 +163,75 @@ struct HealthWorkoutAutoImporterTests {
 
         // A second pass over the same Health data must not duplicate the walk.
         await harness.importer.runCatchUpPass()
+        #expect(try harness.repository.fetchSummaries().count == 1)
+    }
+
+    /// Walks imported before elevation gain was read would otherwise show a
+    /// dash forever, because nothing re-imports a walk that already has its
+    /// route.
+    @Test
+    func walkImportedWithoutElevationIsRepairedOnALaterPass() async throws {
+        let harness = try Self.makeHarness(
+            autoImportEnabled: true,
+            autoImportSince: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        let workoutID = UUID()
+        let started = harness.now.addingTimeInterval(-3_600)
+        let routePoints = NewWalkRecord.sample(startDate: started).trackPoints
+        Self.register(
+            Self.makeWorkout(startedAt: started, id: workoutID),
+            on: harness.client,
+            routePoints: routePoints
+        )
+
+        await harness.importer.runCatchUpPass()
+        let imported = try #require(try harness.repository.fetchSummaries().first)
+        #expect(try harness.repository.fetchDetail(id: imported.id)?.elevationGain == nil)
+
+        // Health now reports the ascent the watch recorded.
+        harness.client.walkingWorkoutCandidates = []
+        harness.client.walkingWorkoutImports = [:]
+        Self.register(
+            Self.makeWorkout(
+                startedAt: started,
+                id: workoutID,
+                elevationAscendedMeters: 94
+            ),
+            on: harness.client,
+            routePoints: routePoints
+        )
+
+        await harness.importer.runCatchUpPass()
+
+        #expect(try harness.repository.fetchSummaries().count == 1)
+        let repaired = try #require(try harness.repository.fetchDetail(id: imported.id))
+        #expect(repaired.elevationGain == 94)
+        #expect(repaired.altitudeSource == .barometer)
+        // A repair is not an import, so it must not be announced as one.
+        #expect(harness.importer.lastImportedCount == 1)
+    }
+
+    /// A workout that simply has no elevation must not be re-imported on every
+    /// pass looking for one that will never arrive.
+    @Test
+    func workoutWithoutElevationIsNotRetriedForever() async throws {
+        let harness = try Self.makeHarness(
+            autoImportEnabled: true,
+            autoImportSince: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        let started = harness.now.addingTimeInterval(-3_600)
+        Self.register(
+            Self.makeWorkout(startedAt: started),
+            on: harness.client,
+            routePoints: NewWalkRecord.sample(startDate: started).trackPoints
+        )
+
+        await harness.importer.runCatchUpPass()
+        let importsAfterFirstPass = harness.client.walkingWorkoutImportRequestCount
+
+        await harness.importer.runCatchUpPass()
+
+        #expect(harness.client.walkingWorkoutImportRequestCount == importsAfterFirstPass)
         #expect(try harness.repository.fetchSummaries().count == 1)
     }
 
@@ -333,6 +405,115 @@ struct HealthWorkoutAutoImporterTests {
         await harness.client.emitWalkingWorkoutChange()
 
         #expect(try harness.repository.fetchSummaries().count == 1)
+        #expect(refreshCount == 1)
+    }
+
+    @Test
+    func autoImportedWalkKeepsWorkoutDistanceDespiteEmptyOrConflictingDistanceSamples() async throws {
+        let harness = try Self.makeHarness(
+            autoImportEnabled: true,
+            autoImportSince: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        let started = harness.now.addingTimeInterval(-6_000)
+        let workout = HealthWalkingWorkout(
+            id: UUID(),
+            startDate: started,
+            endDate: started.addingTimeInterval(5_417),
+            movingDuration: 5_415,
+            distanceMeters: 7_370,
+            sourceName: "Apple Watch",
+            sourceBundleIdentifier: "com.apple.health",
+            timeZoneIdentifier: "Australia/Melbourne"
+        )
+        Self.register(
+            workout,
+            on: harness.client,
+            routePoints: Self.routePoints(for: workout)
+        )
+        harness.client.distanceObservations = [
+            HealthQuantityObservation(
+                sourceIdentifier: "iphone",
+                sourceName: "iPhone",
+                startDate: started,
+                endDate: started.addingTimeInterval(5_415),
+                value: 5_600
+            )
+        ]
+
+        await harness.importer.runCatchUpPass()
+
+        let summary = try #require(try harness.repository.fetchSummaries().first)
+        #expect(summary.displayDistance == 7_370)
+        let detail = try #require(try harness.repository.fetchDetail(id: summary.id))
+        #expect(detail.healthDistance == 7_370)
+        #expect(detail.healthEnrichmentStatus == .completed)
+    }
+
+    @Test
+    func catchUpPassRepairsMismatchedDistanceQuietlyAndOnce() async throws {
+        let harness = try Self.makeHarness(
+            autoImportEnabled: true,
+            autoImportSince: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        let workoutID = UUID()
+        let started = harness.now.addingTimeInterval(-6_000)
+        let routePoints = Self.routePoints(
+            for: Self.makeWorkout(startedAt: started, id: workoutID)
+        )
+
+        let corruptedWorkout = HealthWalkingWorkout(
+            id: workoutID,
+            startDate: started,
+            endDate: started.addingTimeInterval(5_417),
+            movingDuration: 5_415,
+            distanceMeters: 5_600,
+            sourceName: "Apple Watch",
+            sourceBundleIdentifier: "com.apple.health",
+            timeZoneIdentifier: "Australia/Melbourne"
+        )
+        let imported = try harness.repository.importHealthWorkout(
+            HealthWalkingWorkoutImport(
+                workout: corruptedWorkout,
+                routePoints: routePoints
+            ),
+            importedAt: started.addingTimeInterval(5_500),
+            fallbackTimeZoneIdentifier: "UTC"
+        )
+        #expect(imported.displayDistance == 5_600)
+
+        let authoritativeWorkout = HealthWalkingWorkout(
+            id: workoutID,
+            startDate: started,
+            endDate: started.addingTimeInterval(5_417),
+            movingDuration: 5_415,
+            distanceMeters: 7_370,
+            sourceName: "Apple Watch",
+            sourceBundleIdentifier: "com.apple.health",
+            timeZoneIdentifier: "Australia/Melbourne"
+        )
+        Self.register(
+            authoritativeWorkout,
+            on: harness.client,
+            routePoints: routePoints
+        )
+
+        var refreshCount = 0
+        harness.importer.onWalksImported = { refreshCount += 1 }
+
+        await harness.importer.runCatchUpPass()
+
+        let repaired = try #require(try harness.repository.fetchDetail(id: imported.id))
+        #expect(repaired.summary.displayDistance == 7_370)
+        #expect(repaired.healthDistance == 7_370)
+        #expect(repaired.summary.averageSpeed == 7_370.0 / 5_415.0)
+        #expect(harness.importer.lastImportedCount == 0)
+        #expect(harness.importer.lastRouteBackfillCount == 0)
+        #expect(refreshCount == 1)
+
+        let importRequestsAfterRepair = harness.client.walkingWorkoutImportRequestCount
+        await harness.importer.runCatchUpPass()
+
+        #expect(harness.client.walkingWorkoutImportRequestCount == importRequestsAfterRepair)
         #expect(refreshCount == 1)
     }
 }

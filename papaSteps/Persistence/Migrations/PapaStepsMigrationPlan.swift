@@ -6,7 +6,8 @@ enum PapaStepsMigrationPlan: SchemaMigrationPlan {
             PapaStepsSchemaV1.self,
             PapaStepsSchemaV2.self,
             PapaStepsSchemaV3.self,
-            PapaStepsSchemaV4.self
+            PapaStepsSchemaV4.self,
+            PapaStepsSchemaV5.self
         ]
     }
 
@@ -23,6 +24,10 @@ enum PapaStepsMigrationPlan: SchemaMigrationPlan {
             .lightweight(
                 fromVersion: PapaStepsSchemaV3.self,
                 toVersion: PapaStepsSchemaV4.self
+            ),
+            .lightweight(
+                fromVersion: PapaStepsSchemaV4.self,
+                toVersion: PapaStepsSchemaV5.self
             )
         ]
     }

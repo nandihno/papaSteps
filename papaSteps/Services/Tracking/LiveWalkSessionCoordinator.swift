@@ -167,6 +167,7 @@ final class LiveWalkSessionCoordinator: WalkSessionCoordinating {
 
         await reconcilePedometer(at: date)
         await reconstructMovingTime(at: date)
+        await reconstructFloorsAscended(at: date)
         let record = try await engine.finalize(at: date)
         cachedFinalRecord = record
         stopDetector.stop()
@@ -259,7 +260,7 @@ final class LiveWalkSessionCoordinator: WalkSessionCoordinating {
             emit(await engine.ingestAbsoluteAltitude(sample, receivedAt: date))
         case .activity(let sample):
             latestMotionActivity = sample
-            emit(await engine.currentSnapshot(at: date), at: date)
+            emit(await engine.ingestMotionActivity(sample, receivedAt: date), at: date)
         case .unavailable(let metric, let reason):
             emit(
                 await engine.markMotionUnavailable(
@@ -346,6 +347,37 @@ final class LiveWalkSessionCoordinator: WalkSessionCoordinating {
         }
 
         await engine.applyMovingTimeReconstruction(intervals, at: date)
+    }
+
+    /// Recover ascent evidence the live altimeter could not deliver.
+    ///
+    /// `CMAltimeter` has no historical query, so a walk spent with the phone
+    /// pocketed reaches finalization with no relative-altitude samples at all
+    /// and reports a dash. Flights climbed come from the same barometer but are
+    /// counted by iOS regardless of whether this process was awake, and
+    /// `queryPedometerData` will report them for the whole walk after the fact.
+    /// The engine only uses them if they beat what the live sources saw.
+    private func reconstructFloorsAscended(at date: Date) async {
+        guard let sessionStartDate,
+              motionClient.authorizationState == .authorized,
+              motionClient.floorCountingAvailable else {
+            return
+        }
+
+        do {
+            let sample = try await motionClient.queryPedometer(
+                from: sessionStartDate,
+                to: date
+            )
+            emit(
+                await engine.applyFloorsReconstruction(
+                    sample.cumulativeFloorsAscended,
+                    at: date
+                )
+            )
+        } catch {
+            // No floors evidence simply leaves the live figure in place.
+        }
     }
 
     private func reconcilePedometer(at date: Date) async {

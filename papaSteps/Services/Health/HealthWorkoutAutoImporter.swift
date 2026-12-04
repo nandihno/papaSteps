@@ -175,6 +175,7 @@ final class HealthWorkoutAutoImporter {
             guard !workouts.isEmpty else { return }
 
             let candidateIDs = Set(workouts.map(\.id))
+            let deletedIDs = try repository.deletedHealthWorkoutIDs(in: candidateIDs)
             let alreadyImported = try repository.importedHealthWorkoutIDs(
                 in: candidateIDs
             )
@@ -183,26 +184,59 @@ final class HealthWorkoutAutoImporter {
             // the watch is still transferring the location series, and nothing
             // re-notifies for the type we imported. Re-import those walks each
             // pass until the route lands or they age out of the window.
-            let routeless = try repository.healthWorkoutIDsAwaitingRoute(
+            let routeCandidates = Set(workouts.filter {
+                alreadyImported.contains($0.id)
+                    && $0.mayStillBeAwaitingRoute(at: reference)
+            }.map(\.id))
+            let awaitingRoute = try repository.healthWorkoutIDsAwaitingRoute(
+                in: routeCandidates
+            )
+            // Walks imported before elevation gain was read keep a dash
+            // forever otherwise. Workout metadata never arrives late the way a
+            // route does, so only walks whose workout already reports ascent
+            // are worth another pass, and each drops out once repaired.
+            let missingElevation = try repository.healthWorkoutIDsMissingElevation(
                 in: candidateIDs
             )
-            let awaitingRoute = Set(
+            let repairableElevation = Set(
                 workouts
                     .filter {
-                        routeless.contains($0.id)
-                            && $0.mayStillBeAwaitingRoute(at: reference)
+                        missingElevation.contains($0.id)
+                            && $0.elevationAscendedMeters != nil
                     }
                     .map(\.id)
             )
+            let workoutDistances = Dictionary(
+                workouts.compactMap { workout -> (UUID, Double)? in
+                    guard alreadyImported.contains(workout.id),
+                          let distance = workout.distanceMeters else {
+                        return nil
+                    }
+                    return (workout.id, distance)
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
+            let repairableDistance = try repository.healthWorkoutIDsNeedingDistanceRepair(
+                matching: workoutDistances
+            )
             let pending = workouts.filter {
-                !alreadyImported.contains($0.id) || awaitingRoute.contains($0.id)
+                !deletedIDs.contains($0.id) && (!alreadyImported.contains($0.id)
+                    || awaitingRoute.contains($0.id)
+                    || repairableElevation.contains($0.id)
+                    || repairableDistance.contains($0.id))
             }
             guard !pending.isEmpty else { return }
 
             var importedCount = 0
             var backfilledCount = 0
+            var repairedCount = 0
             for workout in pending {
                 let isBackfill = awaitingRoute.contains(workout.id)
+                // Repairing an existing walk's elevation or distance is neither
+                // a new walk nor a route backfill, so it must not be counted as
+                // either.
+                let isMetadataRepair = !isBackfill
+                    && alreadyImported.contains(workout.id)
                 do {
                     let payload = try await client.walkingWorkoutImport(
                         id: workout.id
@@ -219,10 +253,16 @@ final class HealthWorkoutAutoImporter {
                     )
                     if isBackfill {
                         backfilledCount += 1
+                    } else if isMetadataRepair {
+                        repairedCount += 1
                     } else {
                         importedCount += 1
                     }
-                    await healthStore.enrichWalk(id: summary.id)
+                    if !isMetadataRepair {
+                        // The walk is already enriched; only its stored metadata
+                        // was missing or needed repair.
+                        await healthStore.enrichWalk(id: summary.id)
+                    }
                 } catch {
                     // One bad workout must not abandon the rest of the pass.
                     Self.logger.error(
@@ -231,16 +271,23 @@ final class HealthWorkoutAutoImporter {
                 }
             }
 
-            guard importedCount > 0 || backfilledCount > 0 else { return }
-            lastImportedCount = importedCount
-            lastRouteBackfillCount = backfilledCount
-            lastImportDate = now()
-            message = Self.summaryMessage(
-                imported: importedCount,
-                backfilled: backfilledCount
-            )
+            guard importedCount > 0 || backfilledCount > 0 || repairedCount > 0 else {
+                return
+            }
+            // A pass that only repaired stored elevation changed no walk the
+            // user would recognise as new, so it refreshes History without
+            // claiming an import or disturbing the last-import summary.
+            if importedCount > 0 || backfilledCount > 0 {
+                lastImportedCount = importedCount
+                lastRouteBackfillCount = backfilledCount
+                lastImportDate = now()
+                message = Self.summaryMessage(
+                    imported: importedCount,
+                    backfilled: backfilledCount
+                )
+            }
             Self.logger.info(
-                "Auto-imported \(importedCount) walking workout(s); backfilled routes for \(backfilledCount)."
+                "Auto-imported \(importedCount) walking workout(s); backfilled routes for \(backfilledCount); repaired elevation for \(repairedCount)."
             )
             onWalksImported?()
         } catch {
